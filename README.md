@@ -1,6 +1,6 @@
 # PoliceEcologyOptimize (PEO)
 
-<img width="1040" height="1040" alt="PEO_LOGO" src="https://github.com/user-attachments/assets/8c95d246-4f1e-4f84-90b1-1abeedff7940" />
+<img width="1040" height="240" alt="1PEO_LOGO" src="https://github.com/user-attachments/assets/5b15a361-05c1-4149-b84e-ec62af88cf12" />
 
 
 ![Version](https://img.shields.io/badge/Version-v1.54-blue)
