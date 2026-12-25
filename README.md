@@ -1,5 +1,8 @@
 # PoliceEcologyOptimize (PEO)
 
+<img width="1040" height="1040" alt="PEO_LOGO" src="https://github.com/user-attachments/assets/8c95d246-4f1e-4f84-90b1-1abeedff7940" />
+
+
 ![Version](https://img.shields.io/badge/Version-v1.54-blue)
 ![Game](https://img.shields.io/badge/GTA%20VI-v1.0.2.1-orange)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey)
