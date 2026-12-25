@@ -1,0 +1,2647 @@
+// ============================================================================
+// PursuitDispatch v1.26 — NPC auto-dispatch & freeroam cop recruitment patches,
+// dynamic patrol quota scaling, tiered star escalation, and smooth MISSION_FLEE.
+// GTA VI Xbox v1.0.2.1 (PE TimeDateStamp 1794606036)
+// ============================================================================
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdarg>
+#include <cmath>
+#include <atomic>
+#include "../common/NpcWantedReport.h"
+#include "../common/MissionGuard.h"
+#include "../common/ArrestCoordination.h"
+#include "../common/BlueCircleScanner.h"
+#include "../common/GameLanguage.h"
+#include "../common/EntityScriptGuard.h"
+
+struct EntityRef;
+
+namespace vh {
+    using ScriptMainFn     = void (*)();
+    using ScriptRegisterFn = void (*)(HMODULE, ScriptMainFn);
+    using ScriptUnregFn    = void (*)(HMODULE);
+    using ScriptWaitFn     = void (*)(DWORD);
+    using NativeInitFn     = void (*)(uint64_t);
+    using NativePush64Fn   = void (*)(uint64_t);
+    using NativeCallFn     = uint64_t* (*)();
+    using GetGameBaseFn    = uintptr_t (*)();
+    using SpawnPedFn       = int (*)(uint64_t modelKey, const float* pos4, float heading, ::EntityRef* outPed);
+    using SpawnVehicleFn   = int (*)(uint64_t modelKey, const float* pos4, float heading, ::EntityRef* outVeh);
+    using NativeExistsFn   = int (*)(uint64_t hash);
+    using HudNoticeFn      = uint32_t (*)(int type, const char* text, float seconds);
+    using ShowNotifFn      = void (*)(const char* text);
+    static ScriptRegisterFn scriptRegister = nullptr;
+    static ScriptUnregFn    scriptUnregister = nullptr;
+    static ScriptWaitFn     scriptWait = nullptr;
+    static NativeInitFn     nativeInit = nullptr;
+    static NativePush64Fn   nativePush64 = nullptr;
+    static NativeCallFn     nativeCall = nullptr;
+    static GetGameBaseFn    getGameBase = nullptr;
+    static SpawnPedFn       spawnPed = nullptr;
+    static SpawnVehicleFn   spawnVehicle = nullptr;
+    static NativeExistsFn   nativeExists = nullptr;
+    static HudNoticeFn      hudNotice = nullptr;
+    static ShowNotifFn      showNotification = nullptr;
+    static bool Init() {
+        HMODULE h = GetModuleHandleA("ViceHook.dll");
+        if (!h) return false;
+        scriptRegister   = reinterpret_cast<ScriptRegisterFn>(reinterpret_cast<void*>(GetProcAddress(h, "scriptRegister")));
+        scriptUnregister = reinterpret_cast<ScriptUnregFn>(reinterpret_cast<void*>(GetProcAddress(h, "scriptUnregister")));
+        scriptWait       = reinterpret_cast<ScriptWaitFn>(reinterpret_cast<void*>(GetProcAddress(h, "scriptWait")));
+        nativeInit       = reinterpret_cast<NativeInitFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeInit")));
+        nativePush64     = reinterpret_cast<NativePush64Fn>(reinterpret_cast<void*>(GetProcAddress(h, "nativePush64")));
+        nativeCall       = reinterpret_cast<NativeCallFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeCall")));
+        getGameBase      = reinterpret_cast<GetGameBaseFn>(reinterpret_cast<void*>(GetProcAddress(h, "getGameBase")));
+        spawnPed         = reinterpret_cast<SpawnPedFn>(reinterpret_cast<void*>(GetProcAddress(h, "spawnPed")));
+        spawnVehicle     = reinterpret_cast<SpawnVehicleFn>(reinterpret_cast<void*>(GetProcAddress(h, "spawnVehicle")));
+        nativeExists     = reinterpret_cast<NativeExistsFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeExists")));
+        hudNotice        = reinterpret_cast<HudNoticeFn>(reinterpret_cast<void*>(GetProcAddress(h, "hudNotice")));
+        showNotification = reinterpret_cast<ShowNotifFn>(reinterpret_cast<void*>(GetProcAddress(h, "showNotification")));
+        return scriptRegister && scriptUnregister && scriptWait && nativeInit && nativePush64 && nativeCall && getGameBase;
+    }
+}
+
+static constexpr uint32_t EXPECTED_PE_TIMESTAMP = 1794606036u;
+static constexpr uintptr_t RVA_PED_POOL          = 0x0ABB6918;
+static constexpr uintptr_t RVA_PED_ECS_MGR       = 0x0AB56E30;
+static constexpr uintptr_t RVA_RESOLVE_ENTITY    = 0x0526E340;
+static constexpr uintptr_t RVA_BUILD_ENTITY_REF  = 0x0512AEA0;
+static constexpr uintptr_t RVA_GET_PED_LAW_COMP  = 0x04E59150;
+static constexpr uintptr_t RVA_IS_PED_A_COP      = 0x04EF62D0;
+static constexpr uintptr_t RVA_IS_LOCAL_PLAYER   = 0x04DA28F0;
+static constexpr uintptr_t RVA_IS_PLAYER_COMPANION = 0x05226D60;
+static constexpr uintptr_t RVA_HAS_PED_C4A       = 0x04FD55E0;
+static constexpr uintptr_t RVA_GET_PED_C4A       = 0x00D01E10;
+static constexpr uintptr_t RVA_HAS_PED_C40       = 0x050EA240;
+static constexpr uintptr_t RVA_ATTACH_PED_C4A    = 0x05D0E400;
+static constexpr uintptr_t RVA_ATTACH_PED_C40    = 0x05DC3530;
+static constexpr uintptr_t RVA_WANTED_THRESHOLD  = 0x009B1520;
+static constexpr uintptr_t RVA_CRIME_DESC_HASH   = 0x00886630;
+static constexpr uintptr_t RVA_CRIME_REPORT_INIT = 0x05834D60;
+static constexpr uintptr_t RVA_CRIME_REPORT_SETUP= 0x05750F80;
+static constexpr uintptr_t RVA_CAPTURE_PED_DESC  = 0x04FD5630;
+static constexpr uintptr_t RVA_CAPTURE_VEH_DESC  = 0x05BB3250;
+static constexpr uintptr_t RVA_CRIME_REPORT_FIN  = 0x05CB85F0;
+static constexpr uintptr_t RVA_LAW_REPORT_CRIME  = 0x01DD72B0;
+static constexpr uintptr_t RVA_RAISE_WANTED      = 0x02367480;
+static constexpr uintptr_t RVA_CLEAR_WANTED      = 0x02367780;
+static constexpr uintptr_t RVA_LAW_INCIDENT_POOL = 0x0A02CEB8;
+static constexpr uintptr_t RVA_DISPATCH_SERVICES = 0x0A9515B8;
+static constexpr uintptr_t RVA_AMBIENT_LAW_POOL  = 0x099AB140;
+static constexpr uintptr_t RVA_GET_PED_LAW_ORDER = 0x04EF6310;
+static constexpr uintptr_t RVA_GET_CORDER        = 0x04FCE000;
+static constexpr uintptr_t RVA_CAN_RECRUIT_PED   = 0x05322540;
+static constexpr uintptr_t RVA_CAN_RECRUIT_0F20  = 0x005E0F20;
+static constexpr uintptr_t RVA_CAN_RECRUIT_1040  = 0x005E1040;
+static constexpr uintptr_t RVA_RECRUIT_DIST_OK   = 0x058D2110;
+static constexpr uintptr_t RVA_GET_ORDER_CRIT_A        = 0x0588B5B0;
+static constexpr uintptr_t RVA_EVAL_CRITERIA           = 0x0519FAE0;
+static constexpr uintptr_t RVA_SET_FILTER_ENTITY       = 0x04ED0120;
+static constexpr uintptr_t RVA_GET_INCIDENT_BY_ID      = 0x04FCDFB0;
+static constexpr uintptr_t RVA_RESOLVE_PED_BY_RAW      = 0x051AD2B0;
+static constexpr uintptr_t RVA_GET_PERCEPTION_COMP     = 0x04F20050;
+static constexpr uintptr_t RVA_GET_PERCEPTION_ENTRY    = 0x04FFA120;
+static constexpr uintptr_t RVA_LOCAL_TO_WORLD          = 0x04DC3790;
+static constexpr uintptr_t RVA_ORIG_CHECK_DISP_TYPE    = 0x05125400;
+static constexpr uintptr_t RVA_ORIG_CAN_REASSIGN       = 0x005E0F70;
+
+// Native CLawIncident NPC auto-dispatch gates (redirect IsPlayerPed 0x04E238F0 / IsLocalPlayer 0x04DA28F0 -> HasPedWantedComp 0x04FD55E0):
+// Gate 1: CLawIncident::CanActivateDispatch (0x02F482D0, called by 0x02F483A0):
+//   142f482fa: 8b b8 9c 00 00 00   mov  0x9c(%rax),%edi
+//   142f48300: 89 f9               mov  %edi,%ecx
+//   142f48302: e8 e9 b5 ed 01      call 0x144e238f0   (IsPlayerPed)
+//   142f48307: 84 c0               test %al,%al
+//   142f48309: 74 7e               je   0x142f48389
+static constexpr uint8_t EXPECTED_GATE1_CAN_ACTIVATE[17] = {
+    0x8B, 0xB8, 0x9C, 0x00, 0x00, 0x00,
+    0x89, 0xF9,
+    0xE8, 0xE9, 0xB5, 0xED, 0x01,
+    0x84, 0xC0,
+    0x74, 0x7E
+};
+
+// Gate 2: CLawIncident response/search radius wanted-level scaling (0x00B94700):
+//   140b9473f: 8b 88 9c 00 00 00   mov  0x9c(%rax),%ecx
+//   140b94745: e8 a6 f1 28 04      call 0x144e238f0   (IsPlayerPed)
+//   140b9474a: 84 c0               test %al,%al
+//   140b9474c: 74 2f               je   0x140b9477d
+static constexpr uint8_t EXPECTED_GATE2_RADIUS_SCALE[15] = {
+    0x8B, 0x88, 0x9C, 0x00, 0x00, 0x00,
+    0xE8, 0xA6, 0xF1, 0x28, 0x04,
+    0x84, 0xC0,
+    0x74, 0x2F
+};
+
+// Gate 3: Nearby ambient cop reaction event emission (0x00D37F5E):
+//   140d37f81: 44 89 f9            mov  %r15d,%ecx
+//   140d37f84: e8 67 b9 0e 04      call 0x144e238f0   (IsPlayerPed)
+//   140d37f89: 48 8b 4c 24 28      mov  0x28(%rsp),%rcx
+//   140d37f8e: 84 c0               test %al,%al
+//   140d37f90: 75 15               jne  0x140d37fa7
+static constexpr uint8_t EXPECTED_GATE3_AMBIENT_COP[17] = {
+    0x44, 0x89, 0xF9,
+    0xE8, 0x67, 0xB9, 0x0E, 0x04,
+    0x48, 0x8B, 0x4C, 0x24, 0x28,
+    0x84, 0xC0,
+    0x75, 0x15
+};
+
+// Gate 4: CanRecruitPedToIncident -> 0x005E0EF0 (allow reassigning cops holding an existing COrder to NPC pursuits):
+//   1405e0f02: 8b 88 9c 00 00 00   mov  0x9c(%rax),%ecx
+//   1405e0f08: e8 e3 19 7c 04      call 0x144da28f0   (IsLocalPlayer)
+//   1405e0f0d: 89 c1               mov  %eax,%ecx
+//   1405e0f0f: b0 01               mov  $0x1,%al
+//   1405e0f11: 84 c9               test %cl,%cl
+//   1405e0f13: 74 05               je   0x1405e0f1a
+static constexpr uint8_t EXPECTED_GATE4_CAN_RECRUIT_REASSIGN[19] = {
+    0x8B, 0x88, 0x9C, 0x00, 0x00, 0x00,
+    0xE8, 0xE3, 0x19, 0x7C, 0x04,
+    0x89, 0xC1,
+    0xB0, 0x01,
+    0x84, 0xC9,
+    0x74, 0x05
+};
+
+struct NativeAutoDispatchGateSpec {
+    const char* name;
+    uintptr_t contextRva;
+    uintptr_t callsiteRva;
+    const uint8_t* expectedContext;
+    size_t expectedLen;
+};
+
+static constexpr size_t kAutoDispatchGateCount = 4;
+static constexpr NativeAutoDispatchGateSpec kAutoDispatchGates[kAutoDispatchGateCount] = {
+    { "CanActivateDispatch",  0x02F482FA, 0x02F48302, EXPECTED_GATE1_CAN_ACTIVATE,        sizeof(EXPECTED_GATE1_CAN_ACTIVATE)        },
+    { "IncidentRadiusScale",  0x00B9473F, 0x00B94745, EXPECTED_GATE2_RADIUS_SCALE,        sizeof(EXPECTED_GATE2_RADIUS_SCALE)        },
+    { "AmbientCopRecruit",    0x00D37F81, 0x00D37F84, EXPECTED_GATE3_AMBIENT_COP,         sizeof(EXPECTED_GATE3_AMBIENT_COP)         },
+    { "CanRecruitReassign",   0x005E0F02, 0x005E0F08, EXPECTED_GATE4_CAN_RECRUIT_REASSIGN,sizeof(EXPECTED_GATE4_CAN_RECRUIT_REASSIGN)},
+};
+
+// Gate 5 (v1.26): SUB_B2F490 -> 0x145125400 (allow idle t940==4 dispatched cops with hasOrd==0 to re-enter
+// freeroam recruitment while still passing through the engine's native popType (1..5) and c820 script/world-event guards):
+//   140b2f4c4: e8 77 44 2f 04    call 0x144e23940
+//   140b2f4c9: 48 89 f1          mov  %rsi,%rcx
+//   140b2f4cc: 89 c2             mov  %eax,%edx
+//   140b2f4ce: 89 c7             mov  %eax,%edi
+//   140b2f4d0: e8 2b 5f 5f 04    call 0x145125400   <-- callsite (offset +12)
+//   140b2f4d5: 84 c0             test %al,%al
+//   140b2f4d7: 75 51             jne  0x140b2f52a
+static constexpr uintptr_t RVA_CTX_IDLE_COP_RECRUIT  = 0x00B2F4C4;
+static constexpr uintptr_t RVA_CALL_IDLE_COP_RECRUIT = 0x00B2F4D0;
+static constexpr uint8_t EXPECTED_GATE5_IDLE_COP_RECRUIT[21] = {
+    0xE8, 0x77, 0x44, 0x2F, 0x04,
+    0x48, 0x89, 0xF1,
+    0x89, 0xC2,
+    0x89, 0xC7,
+    0xE8, 0x2B, 0x5F, 0x5F, 0x04,
+    0x84, 0xC0,
+    0x75, 0x51
+};
+
+// Gate 6 (v1.26): CanRecruitPedToIncident -> 0x1405E0F70 (allow cops stuck on stale/ended/searching/distant
+// COrders to switch to a closer active freeroam incident; still flows through SUB_B2F490 popType + c820 guards):
+//   1453225bf: 45 8b 86 88 00 00 00  mov  0x88(%r14),%r8d
+//   1453225c6: 48 89 f9              mov  %rdi,%rcx
+//   1453225c9: 89 da                 mov  %ebx,%edx
+//   1453225cb: e8 a0 e9 2b fb        call 0x1405e0f70   <-- callsite (offset +12)
+//   1453225d0: 84 c0                 test %al,%al
+//   1453225d2: 74 ab                 je   0x14532257f
+//   1453225d4: eb 8b                 jmp  0x145322561
+static constexpr uintptr_t RVA_CTX_STALE_ORD_REASSIGN  = 0x053225BF;
+static constexpr uintptr_t RVA_CALL_STALE_ORD_REASSIGN = 0x053225CB;
+static constexpr uint8_t EXPECTED_GATE6_STALE_ORD_REASSIGN[23] = {
+    0x45, 0x8B, 0x86, 0x88, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xF9,
+    0x89, 0xDA,
+    0xE8, 0xA0, 0xE9, 0x2B, 0xFB,
+    0x84, 0xC0,
+    0x74, 0xAB,
+    0xEB, 0x8B
+};
+
+static constexpr uint64_t N_PLAYER_PED_ID            = 0x6471F11FF69D8A77ULL;
+static constexpr uint64_t N_SECONDARY_PLAYER_PED     = 0xDA47D31E9BE29968ULL;
+static constexpr uint64_t N_DOES_ENTITY_EXIST        = 0xD1F0E9882BD42914ULL;
+static constexpr uint64_t N_IS_PED_A_PLAYER          = 0x73934974EDACB3CBULL;
+static constexpr uint64_t N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP = 0xAB7822DC01A10F2DULL;
+static constexpr uint64_t N_GET_PED_RELATIONSHIP_GROUP_HASH   = 0x9D26A0FB82422FB7ULL;
+static constexpr uint64_t N_IS_PED_A_COP             = 0xCC532654BF7AE433ULL;
+static constexpr uint64_t N_IS_PED_HUMAN             = 0x566D8862467FF9E2ULL;
+static constexpr uint64_t N_IS_PED_DEAD_OR_DYING     = 0x7736AFC7CCE82124ULL;
+static constexpr uint64_t N_IS_PED_FLEEING           = 0xC7E07B7D44331FF4ULL;
+static constexpr uint64_t N_IS_PED_RUNNING           = 0xE890D75D3AD79003ULL;
+static constexpr uint64_t N_IS_PED_SPRINTING         = 0xD3F03E97A81BA832ULL;
+static constexpr uint64_t N_IS_PED_CUFFED            = 0x436EF97A8B1AA64CULL;
+static constexpr uint64_t N_IS_PED_FATALLY_INJURED   = 0xA912A57F27C6BAF8ULL;
+static constexpr uint64_t N_WAS_PED_KNOCKED_OUT      = 0x153112DE9E89808CULL;
+static constexpr uint64_t N_IS_PED_RAGDOLL           = 0xA7E3A4AAB81B1688ULL;
+static constexpr uint64_t N_IS_PED_BEING_STUNNED     = 0x4BEC7117B045331CULL; // h,i32->b
+static constexpr uint64_t N_GET_ENTITY_SPEED         = 0x5ACC207E04945AEFULL;
+static constexpr uint64_t N_GET_ENTITY_COORDS        = 0x6C660BB25792A0F9ULL;
+static constexpr uint64_t N_IS_LAW_INCIDENT_ACTIVE   = 0xEA75345552BFE39CULL;
+static constexpr uint64_t N_GET_PLAYER_WANTED_LEVEL  = 0xF6740262543ACD06ULL;
+static constexpr uint64_t N_GET_WANTED_SCORE         = 0xB7E09B7422A029FEULL;
+static constexpr uint64_t N_SET_CAN_LAW_ARREST_PED   = 0x3F4D07D3293F5738ULL;
+static constexpr uint64_t N_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS = 0x5B81B0768A340DF4ULL;
+static constexpr uint64_t N_IS_PED_IN_ANY_VEHICLE    = 0xE2DA35F466854298ULL;
+static constexpr uint64_t N_GET_VEHICLE_PED_IS_IN    = 0xE5D157829F6B52FEULL;
+static constexpr uint64_t N_GET_PED_IN_VEHICLE_SEAT  = 0x8F49AC9944BF22DDULL;
+static constexpr uint64_t N_TASK_VEHICLE_MISSION_PED_TARGET       = 0x0EA29A856BABAD72ULL; // h,h,h,i32,f32,u32,f32,f32,b-> (12 cells)
+static constexpr uint64_t N_GET_ACTIVE_VEHICLE_MISSION_TYPE   = 0x1A12B354ACB51459ULL; // h->i32
+static constexpr uint64_t N_SET_DRIVER_AGGRESSIVENESS         = 0x35EFB1C358CE09F7ULL; // h,f32->
+static constexpr uint64_t N_SET_DRIVER_ABILITY                = 0xFBD03A3C4E6A0057ULL; // h,f32->
+static constexpr uint64_t N_SET_PED_COMBAT_ATTRIBUTES         = 0xF86A1FE660886B8CULL; // h,i32,b->
+static constexpr uint64_t N_GET_ENTITY_MODEL                  = 0x6DEF2C9A2589560CULL; // h->u64
+static constexpr uint64_t N_GET_ENTITY_FORWARD_VECTOR         = 0xA44F6468DBED263FULL; // h->v3
+static constexpr uint64_t N_GET_ENTITY_HEADING                = 0x91D0AAF83DCF226AULL; // h->f32
+static constexpr uint64_t N_SET_ENTITY_VISIBLE                = 0x37B27ED0E86B4B03ULL; // h,b->
+static constexpr uint64_t N_SET_ENTITY_ALPHA                  = 0xE2618458F20896D4ULL; // h,i32,b->
+static constexpr uint64_t N_SET_PED_INTO_VEHICLE              = 0x61E3F9C208A4F29DULL; // h,h,i32->
+static constexpr uint64_t N_GET_CLOSEST_VEHICLE_NODE_HEADING  = 0x34DBCCABDC3002B3ULL; // v3,u64,u64,i32->b
+static constexpr uint64_t N_IS_THIS_MODEL_A_CAR               = 0x53852E42645E00E9ULL; // u64->b
+static constexpr uint64_t N_SET_VEHICLE_ENGINE_ON             = 0x3465D18749B305EBULL; // h,b,b,b->
+static constexpr uint64_t N_SET_VEHICLE_ON_GROUND_PROPERLY    = 0xFE1F80AD8D9CCCDAULL; // h,b,i32,b->b
+static constexpr uint64_t N_SET_VEHICLE_FORWARD_SPEED         = 0x60ED09180606D50BULL; // h,f32,b->
+static constexpr uint64_t N_LAW_REPORT_CRIME                  = 0xF787567009FC7988ULL; // ptr(buf+8)->
+static constexpr uint64_t N_GET_WANTED_INCIDENT_FOR_PED       = 0xC6083B9EAAA46238ULL; // h,u32,b->i32
+static constexpr uint64_t N_SET_WANTED_AI_COMBAT_INFO         = 0xC359E06DA2A87B62ULL; // i32,u32->
+
+static constexpr uint32_t HASH_LAW_COMBAT_LETHAL              = 0x11CA4541u;
+static constexpr uint32_t HASH_LAW_COMBAT_NONLETHAL           = 0xD09FF217u;
+static constexpr uint32_t HASH_CRIME_UNARMED_ASSAULT          = 0x5098CC5Au;
+
+struct EntityRef {
+    uint64_t lo = 0, hi = 0;
+    bool Valid() const { return (lo | hi) != 0; }
+    bool operator==(const EntityRef& o) const { return lo == o.lo && hi == o.hi; }
+    bool operator!=(const EntityRef& o) const { return !(*this == o); }
+};
+struct Vec3 { float x = 0.0f, y = 0.0f, z = 0.0f; };
+
+static inline void PushEntity(const EntityRef& e) { vh::nativePush64(e.lo); vh::nativePush64(e.hi); }
+static inline void PushInt(int v) { vh::nativePush64(static_cast<uint64_t>(static_cast<int64_t>(v))); }
+static inline void PushFloat(float v) { uint32_t u = 0; memcpy(&u, &v, 4); vh::nativePush64(static_cast<uint64_t>(u)); }
+static inline void PushVec3(const Vec3& v) {
+    uint32_t ux = 0, uy = 0, uz = 0;
+    memcpy(&ux, &v.x, 4); memcpy(&uy, &v.y, 4); memcpy(&uz, &v.z, 4);
+    vh::nativePush64((static_cast<uint64_t>(uy) << 32) | static_cast<uint64_t>(ux));
+    vh::nativePush64(static_cast<uint64_t>(uz));
+}
+static inline EntityRef CallEntity0(uint64_t h) {
+    vh::nativeInit(h); uint64_t* r = vh::nativeCall();
+    return r ? EntityRef{r[0], r[1]} : EntityRef{};
+}
+static inline bool CallBoolE(uint64_t h, const EntityRef& e) {
+    vh::nativeInit(h); PushEntity(e); uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+static inline bool CallBoolEE(uint64_t h, const EntityRef& e0, const EntityRef& e1) {
+    vh::nativeInit(h); PushEntity(e0); PushEntity(e1); uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+static inline bool CallBoolEI(uint64_t h, const EntityRef& e, int p1) {
+    vh::nativeInit(h); PushEntity(e); PushInt(p1); uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+static inline int CallIntE(uint64_t h, const EntityRef& e) {
+    vh::nativeInit(h); PushEntity(e); uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int>(static_cast<int32_t>(r[0])) : 0;
+}
+static inline uint32_t CallU32E(uint64_t h, const EntityRef& e) {
+    vh::nativeInit(h); PushEntity(e); uint64_t* r = vh::nativeCall();
+    return r ? static_cast<uint32_t>(r[0] & 0xFFFFFFFFULL) : 0u;
+}
+static inline float CallFloatE(uint64_t h, const EntityRef& e) {
+    vh::nativeInit(h); PushEntity(e); uint64_t* r = vh::nativeCall();
+    if (!r) return 0.0f;
+    uint32_t u = static_cast<uint32_t>(r[0]);
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+static inline uint64_t CallU64E(uint64_t h, const EntityRef& e) {
+    vh::nativeInit(h); PushEntity(e); uint64_t* r = vh::nativeCall();
+    return r ? r[0] : 0ULL;
+}
+static inline bool IsNativeAvailable(uint64_t h) {
+    return vh::nativeExists ? (vh::nativeExists(h) != 0) : true;
+}
+static inline Vec3 Native_GetEntityForwardVector(const EntityRef& e) {
+    vh::nativeInit(N_GET_ENTITY_FORWARD_VECTOR); PushEntity(e);
+    uint64_t* r = vh::nativeCall(); Vec3 out{0.0f, 1.0f, 0.0f}; if (!r) return out;
+    uint32_t ux = (uint32_t)(r[0] & 0xFFFFFFFFULL), uy = (uint32_t)(r[0] >> 32), uz = (uint32_t)(r[1] & 0xFFFFFFFFULL);
+    memcpy(&out.x, &ux, 4); memcpy(&out.y, &uy, 4); memcpy(&out.z, &uz, 4); return out;
+}
+static inline float Native_GetEntityHeading(const EntityRef& e) {
+    return CallFloatE(N_GET_ENTITY_HEADING, e);
+}
+static inline void Native_SetEntityVisible(const EntityRef& e, bool visible) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_VISIBLE); PushEntity(e);
+    vh::nativePush64(visible ? 1ULL : 0ULL); vh::nativeCall();
+}
+static inline void Native_SetEntityAlpha(const EntityRef& e, int alpha, bool skin = false) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_ALPHA); PushEntity(e); PushInt(alpha);
+    vh::nativePush64(skin ? 1ULL : 0ULL); vh::nativeCall();
+}
+static inline void Native_SetPedIntoVehicle(const EntityRef& ped, const EntityRef& veh, int seat) {
+    if (!ped.Valid() || !veh.Valid()) return;
+    vh::nativeInit(N_SET_PED_INTO_VEHICLE); PushEntity(ped); PushEntity(veh); PushInt(seat); vh::nativeCall();
+}
+static inline bool Native_GetClosestVehicleNodeWithHeading(const Vec3& nearPos, Vec3& outPos, float& outHeading, int nodeType = 1) {
+    alignas(16) float pos4[4] = {};
+    float hd = 0.0f;
+    vh::nativeInit(N_GET_CLOSEST_VEHICLE_NODE_HEADING);
+    PushVec3(nearPos);
+    vh::nativePush64(reinterpret_cast<uint64_t>(pos4));
+    vh::nativePush64(reinterpret_cast<uint64_t>(&hd));
+    PushInt(nodeType);
+    uint64_t* r = vh::nativeCall();
+    bool ok = r && ((r[0] & 0xFF) != 0);
+    if (ok) {
+        outPos = Vec3{pos4[0], pos4[1], pos4[2]};
+        outHeading = hd;
+    }
+    return ok;
+}
+static inline bool Native_IsThisModelACar(uint64_t modelKey) {
+    if (modelKey == 0ULL) return false;
+    vh::nativeInit(N_IS_THIS_MODEL_A_CAR); vh::nativePush64(modelKey);
+    uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+static inline void Native_SetVehicleEngineOn(const EntityRef& veh, bool value, bool instantly, bool disableAutoStart) {
+    if (!veh.Valid()) return;
+    vh::nativeInit(N_SET_VEHICLE_ENGINE_ON); PushEntity(veh);
+    vh::nativePush64(value ? 1ULL : 0ULL);
+    vh::nativePush64(instantly ? 1ULL : 0ULL);
+    vh::nativePush64(disableAutoStart ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+static inline bool Native_SetVehicleOnGroundProperly(const EntityRef& veh) {
+    if (!veh.Valid()) return false;
+    vh::nativeInit(N_SET_VEHICLE_ON_GROUND_PROPERLY); PushEntity(veh);
+    vh::nativePush64(0ULL); PushInt(0); vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+static inline void Native_SetVehicleForwardSpeed(const EntityRef& veh, float speed) {
+    if (!veh.Valid()) return;
+    // GTA VI 1.0.2.1 layout: (h, f32, b)->
+    vh::nativeInit(N_SET_VEHICLE_FORWARD_SPEED); PushEntity(veh); PushFloat(speed);
+    vh::nativePush64(0ULL); vh::nativeCall();
+}
+static inline void Native_ReportCrime(const EntityRef& susRef, const Vec3& pos, uint32_t crimeHash, bool attachDesc = true) {
+    if (!susRef.Valid() || !IsNativeAvailable(N_LAW_REPORT_CRIME)) return;
+    alignas(16) uint8_t buf[0x110] = {};
+    memcpy(buf + 0x20, &pos.x, sizeof(float));
+    memcpy(buf + 0x24, &pos.y, sizeof(float));
+    memcpy(buf + 0x28, &pos.z, sizeof(float));
+    memcpy(buf + 0x30, &crimeHash, sizeof(uint32_t));
+    memcpy(buf + 0x34, &susRef, sizeof(susRef));
+    int32_t mode = 2;
+    memcpy(buf + 0x94, &mode, sizeof(int32_t));
+    if (attachDesc) {
+        buf[0x97] = 1; // script obj +0x8F -> CapturePedDesc(report+0x10, pedObj, 1, 1, 1) (ped appearance/outfit/identity)
+        buf[0x98] = 1; // script obj +0x90 -> CaptureVehDesc(report+0x70, pedObj, 1) (vehicle model/colour/plate)
+    }
+    buf[0x9A] = 1;
+    buf[0x9F] = 1;
+    buf[0xA2] = 1;
+    buf[0xA5] = 1;
+    vh::nativeInit(N_LAW_REPORT_CRIME);
+    vh::nativePush64(reinterpret_cast<uint64_t>(buf + 0x08));
+    vh::nativeCall();
+}
+static inline void Native_SyncWantedCombatInfo(const EntityRef& susRef, bool isLethal, int32_t* outIncId = nullptr) {
+    if (outIncId) *outIncId = -1;
+    if (!susRef.Valid() ||
+        !IsNativeAvailable(N_GET_WANTED_INCIDENT_FOR_PED) ||
+        !IsNativeAvailable(N_SET_WANTED_AI_COMBAT_INFO)) {
+        return;
+    }
+    vh::nativeInit(N_GET_WANTED_INCIDENT_FOR_PED);
+    PushEntity(susRef);
+    vh::nativePush64(static_cast<uint64_t>(HASH_LAW_COMBAT_LETHAL));
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    int32_t incId = r ? static_cast<int32_t>(r[0] & 0xFFFFFFFFULL) : -1;
+    if (incId < 0) {
+        vh::nativeInit(N_GET_WANTED_INCIDENT_FOR_PED);
+        PushEntity(susRef);
+        vh::nativePush64(0ULL);
+        vh::nativePush64(0ULL);
+        r = vh::nativeCall();
+        incId = r ? static_cast<int32_t>(r[0] & 0xFFFFFFFFULL) : -1;
+    }
+    if (outIncId) *outIncId = incId;
+    if (incId >= 0) {
+        uint32_t targetHash = isLethal ? HASH_LAW_COMBAT_LETHAL : HASH_LAW_COMBAT_NONLETHAL;
+        vh::nativeInit(N_SET_WANTED_AI_COMBAT_INFO);
+        vh::nativePush64(static_cast<uint64_t>(static_cast<uint32_t>(incId)));
+        vh::nativePush64(static_cast<uint64_t>(targetHash));
+        vh::nativeCall();
+    }
+}
+static inline int32_t Native_CreateLawDispatchForCoordsWithCombat(const EntityRef& susRef, const Vec3& coords, uint32_t combatHash) {
+    if (!susRef.Valid() || !IsNativeAvailable(N_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS)) return -1;
+    vh::nativeInit(N_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS);
+    PushEntity(susRef);
+    PushVec3(coords);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(static_cast<uint64_t>(combatHash));
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int32_t>(r[0] & 0xFFFFFFFFULL) : -1;
+}
+static inline void ShowTestNotice(const char* text) {
+    if (!text) return;
+    if (vh::hudNotice) {
+        if (vh::hudNotice(11, text, 3.5f) != 0u) return;
+        if (vh::hudNotice(4, text, 3.5f) != 0u) return;
+    }
+    if (vh::showNotification) {
+        vh::showNotification(text);
+    }
+}
+static inline Vec3 Native_GetEntityCoords(const EntityRef& e) {
+    vh::nativeInit(N_GET_ENTITY_COORDS); PushEntity(e); vh::nativePush64(1ULL);
+    uint64_t* r = vh::nativeCall(); Vec3 out{}; if (!r) return out;
+    uint32_t ux = (uint32_t)(r[0] & 0xFFFFFFFFULL), uy = (uint32_t)(r[0] >> 32), uz = (uint32_t)(r[1] & 0xFFFFFFFFULL);
+    memcpy(&out.x, &ux, 4); memcpy(&out.y, &uy, 4); memcpy(&out.z, &uz, 4); return out;
+}
+static inline int Native_CreateLawDispatchResponseForCoords(const EntityRef& anchor, const Vec3& coords) {
+    vh::nativeInit(N_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS);
+    PushEntity(anchor); PushVec3(coords);
+    PushInt(0); PushInt(0); PushInt(0); PushInt(0); PushInt(0);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int>(static_cast<int32_t>(r[0])) : -1;
+}
+static HMODULE g_hModule = nullptr;
+static FILE* g_logFile = nullptr;
+static char g_iniPath[MAX_PATH] = {};
+static uintptr_t g_gameBase = 0;
+static std::atomic<bool> g_stopRequested{false};
+static bc_scanner::Controller g_scanner;
+static game_lang::Tracker     g_lang;
+
+struct Config {
+    bool enabled = true;
+    bool missionGuardEnabled = true;
+    int missionGuardResumeDelayMs = 2000;
+    int tickMs = 250;
+    bool requireFleeing = true;
+    float fleeSpeedMin = 1.5f;
+    int minStars = 1;
+    int star1To2Sec = 45;  // Tiered +1 star chase intervals (0 = disable step)
+    int star2To3Sec = 100;
+    int star3To4Sec = 120;
+    int star4To5Sec = 150;
+    bool nativeAutoDispatchPatch = true; // 4 IsPlayerPed/IsLocalPlayer -> HasPedWantedComp gates
+    bool freeroamIdleCopRecruit = true;  // Unlock idle t940==3/4 cops (hasOrd==0) in freeroam (popType 1..5 + c820 guarded)
+    bool freeroamStaleOrderReassign = true; // Reassign cops stuck on ended/searching/distant COrders in freeroam
+    bool patrolQuotaBoostEnabled = true; // Raise svc=1[0] patrol car quota by star level at stage >= 2
+    int patrolQuotaStars[5] = { 2, 4, 5, 6, 6 }; // 1..5 stars (0 = keep native)
+    bool manualDispatchEnabled = false;
+    bool dispatchInitial = true;
+    bool dispatchOnTier = true;
+    int dispatchIntervalMinSec = 5;
+    int dispatchIntervalMaxSec = 30;
+    int maxDispatchRequests = 0;   // 0 = unlimited
+    bool escapeTaskEnabled = true; // CTaskVehicleFlee for fleeing suspect vehicles
+    float escapeSpeed = 0.0f;      // 0 = use DEFAULT_ESCAPE_SPEED_MPS (20.0 m/s)
+    int escapeReissueMs = 2000;
+    bool attachDescription = true;
+    bool testSpawnKeyEnabled = true;
+    int testSpawnKeyVk = VK_OEM_PLUS; // 0xBB = '=' / '+'
+    bool testSpawnRequireShift = true;
+    float testSpawnDistance = 16.0f;
+    bool testSpawnSnapRoad = true;
+    bool testSpawnUseNativeReportCrime = false;
+    int testSpawnStars = 2;
+    bool diagOrderLog = false;
+    bool diagRecruitLog = false;
+    bool debugLog = true;
+};
+static Config g_cfg;
+static mission_guard::Guard g_missionGuard;
+
+static void LogMsg(const char* fmt, ...) {
+    if (!g_cfg.debugLog || !g_logFile) return;
+    SYSTEMTIME st{}; GetLocalTime(&st);
+    fprintf(g_logFile, "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list ap; va_start(ap, fmt); vfprintf(g_logFile, fmt, ap); va_end(ap);
+    fputc('\n', g_logFile); fflush(g_logFile);
+}
+static bool RefreshGameLanguage(ULONGLONG now, bool force = false) {
+    if (g_lang.Update(now, g_gameBase, vh::nativeInit, vh::nativeCall, force)) {
+        LogMsg("[LANG] hash=0x%08X iso='%s' -> %s",
+               g_lang.lastHash, g_lang.lastIso, g_lang.IsChinese() ? "zh" : "en");
+        return true;
+    }
+    return false;
+}
+static int RdInt(const char* key, int def) {
+    return g_iniPath[0] ? static_cast<int>(GetPrivateProfileIntA("PursuitDispatch", key, def, g_iniPath)) : def;
+}
+static float RdFloat(const char* key, float def) {
+    if (!g_iniPath[0]) return def;
+    char buf[64] = {}; GetPrivateProfileStringA("PursuitDispatch", key, "", buf, sizeof(buf), g_iniPath);
+    if (!buf[0]) return def;
+    char* end = nullptr;
+    float v = std::strtof(buf, &end);
+    return (end != buf && std::isfinite(v)) ? v : def;
+}
+static void InitPathsAndConfig() {
+    char exe[MAX_PATH] = {}; GetModuleFileNameA(g_hModule, exe, MAX_PATH);
+    char* slash = strrchr(exe, '\\'); if (slash) *(slash + 1) = 0;
+    std::snprintf(g_iniPath, sizeof(g_iniPath), "%sPursuitDispatch.ini", exe);
+    g_cfg.enabled = RdInt("enabled", 1) != 0;
+    g_cfg.missionGuardEnabled = RdInt("mission_guard_enabled", 1) != 0;
+    g_cfg.missionGuardResumeDelayMs = RdInt("mission_guard_resume_delay_ms", 2000);
+    g_cfg.tickMs = RdInt("tick_ms", 250);
+    g_cfg.requireFleeing = RdInt("require_fleeing", 1) != 0;
+    g_cfg.fleeSpeedMin = RdFloat("flee_speed_min", 1.5f);
+    g_cfg.minStars = RdInt("min_stars", 1);
+    g_cfg.star1To2Sec = RdInt("star_1_to_2_sec", 45);
+    g_cfg.star2To3Sec = RdInt("star_2_to_3_sec", 100);
+    g_cfg.star3To4Sec = RdInt("star_3_to_4_sec", 120);
+    g_cfg.star4To5Sec = RdInt("star_4_to_5_sec", 150);
+    g_cfg.nativeAutoDispatchPatch = RdInt("native_auto_dispatch_patch", 1) != 0;
+    g_cfg.freeroamIdleCopRecruit = RdInt("freeroam_idle_cop_recruit", 1) != 0;
+    g_cfg.freeroamStaleOrderReassign = RdInt("freeroam_stale_order_reassign", 1) != 0;
+    g_cfg.patrolQuotaBoostEnabled = RdInt("patrol_quota_boost_enabled", 1) != 0;
+    g_cfg.patrolQuotaStars[0] = RdInt("patrol_quota_1star", 2);
+    g_cfg.patrolQuotaStars[1] = RdInt("patrol_quota_2star", 4);
+    g_cfg.patrolQuotaStars[2] = RdInt("patrol_quota_3star", 5);
+    g_cfg.patrolQuotaStars[3] = RdInt("patrol_quota_4star", 6);
+    g_cfg.patrolQuotaStars[4] = RdInt("patrol_quota_5star", 6);
+    for (int i = 0; i < 5; ++i) {
+        if (g_cfg.patrolQuotaStars[i] < 0) g_cfg.patrolQuotaStars[i] = 0;
+        if (g_cfg.patrolQuotaStars[i] > 12) g_cfg.patrolQuotaStars[i] = 12;
+    }
+    g_cfg.manualDispatchEnabled = RdInt("manual_dispatch_enabled", 0) != 0;
+    g_cfg.dispatchInitial = RdInt("dispatch_initial", 1) != 0;
+    g_cfg.dispatchOnTier = RdInt("dispatch_on_tier", 1) != 0;
+    g_cfg.dispatchIntervalMinSec = RdInt("dispatch_interval_min_sec", 5);
+    g_cfg.dispatchIntervalMaxSec = RdInt("dispatch_interval_max_sec", 30);
+    g_cfg.maxDispatchRequests = RdInt("max_dispatch_requests", 0);
+    g_cfg.escapeTaskEnabled = RdInt("escape_task_enabled", 1) != 0;
+    g_cfg.escapeSpeed = RdFloat("escape_speed", 0.0f);
+    g_cfg.escapeReissueMs = RdInt("escape_reissue_ms", 2000);
+    g_cfg.attachDescription = RdInt("attach_description", 1) != 0;
+    g_cfg.testSpawnKeyEnabled = RdInt("test_spawn_key_enabled", 1) != 0;
+    {
+        char vkBuf[64] = {};
+        GetPrivateProfileStringA("PursuitDispatch", "test_spawn_key_vk", "0xBB", vkBuf, sizeof(vkBuf), g_iniPath);
+        char* end = nullptr;
+        long parsed = std::strtol(vkBuf, &end, 0);
+        g_cfg.testSpawnKeyVk = (end != vkBuf && parsed > 0 && parsed < 256) ? static_cast<int>(parsed) : VK_OEM_PLUS;
+    }
+    g_cfg.testSpawnRequireShift = RdInt("test_spawn_require_shift", 1) != 0;
+    g_cfg.testSpawnDistance = RdFloat("test_spawn_distance", 16.0f);
+    if (g_cfg.testSpawnDistance < 6.0f) g_cfg.testSpawnDistance = 6.0f;
+    if (g_cfg.testSpawnDistance > 60.0f) g_cfg.testSpawnDistance = 60.0f;
+    g_cfg.testSpawnSnapRoad = RdInt("test_spawn_snap_road", 1) != 0;
+    g_cfg.testSpawnUseNativeReportCrime = RdInt("test_spawn_use_native_report_crime", 0) != 0;
+    g_cfg.testSpawnStars = RdInt("test_spawn_stars", 2);
+    if (g_cfg.testSpawnStars < 1) g_cfg.testSpawnStars = 1;
+    if (g_cfg.testSpawnStars > 5) g_cfg.testSpawnStars = 5;
+    g_cfg.diagOrderLog = RdInt("diag_order_log", 0) != 0;
+    g_cfg.diagRecruitLog = RdInt("diag_recruit_log", 0) != 0;
+    g_cfg.debugLog = RdInt("debug_log", 1) != 0;
+    if (g_cfg.debugLog) {
+        char tmp[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tmp);
+        char logPath[MAX_PATH] = {};
+        std::snprintf(logPath, sizeof(logPath), "%sPursuitDispatch.log", tmp);
+        g_logFile = fopen(logPath, "w");
+    }
+    if (g_cfg.tickMs < 50) g_cfg.tickMs = 50;
+    if (g_cfg.tickMs > 2000) g_cfg.tickMs = 2000;
+    if (g_cfg.fleeSpeedMin < 0.0f) g_cfg.fleeSpeedMin = 0.0f;
+    if (g_cfg.minStars < 1) g_cfg.minStars = 1;
+    if (g_cfg.minStars > 5) g_cfg.minStars = 5;
+    auto clampStep = [](int& s) {
+        if (s < 0) s = 0;
+        else if (s > 0 && s < 5) s = 5;
+        if (s > 3600) s = 3600;
+    };
+    clampStep(g_cfg.star1To2Sec);
+    clampStep(g_cfg.star2To3Sec);
+    clampStep(g_cfg.star3To4Sec);
+    clampStep(g_cfg.star4To5Sec);
+    if (g_cfg.dispatchIntervalMinSec < 1) g_cfg.dispatchIntervalMinSec = 1;
+    if (g_cfg.dispatchIntervalMaxSec < 1) g_cfg.dispatchIntervalMaxSec = 1;
+    if (g_cfg.dispatchIntervalMinSec > 3600) g_cfg.dispatchIntervalMinSec = 3600;
+    if (g_cfg.dispatchIntervalMaxSec > 3600) g_cfg.dispatchIntervalMaxSec = 3600;
+    if (g_cfg.dispatchIntervalMaxSec < g_cfg.dispatchIntervalMinSec) g_cfg.dispatchIntervalMaxSec = g_cfg.dispatchIntervalMinSec;
+    if (g_cfg.escapeSpeed < 0.0f) g_cfg.escapeSpeed = 0.0f;
+    if (g_cfg.escapeSpeed > 0.0f && g_cfg.escapeSpeed < 5.0f) g_cfg.escapeSpeed = 5.0f;
+    if (g_cfg.escapeSpeed > 200.0f) g_cfg.escapeSpeed = 200.0f;
+    if (g_cfg.escapeReissueMs < 0) g_cfg.escapeReissueMs = 0;
+    else if (g_cfg.escapeReissueMs > 0 && g_cfg.escapeReissueMs < 500) g_cfg.escapeReissueMs = 500;
+    if (g_cfg.escapeReissueMs > 10000) g_cfg.escapeReissueMs = 10000;
+    if (g_cfg.maxDispatchRequests < 0) g_cfg.maxDispatchRequests = 0;
+    if (g_cfg.maxDispatchRequests > 1000) g_cfg.maxDispatchRequests = 1000;
+    g_missionGuard.enabled = g_cfg.missionGuardEnabled;
+    g_missionGuard.resumeDelayMs = static_cast<DWORD>(g_cfg.missionGuardResumeDelayMs);
+}
+static int GetStarStepIntervalSec(int currentTier) {
+    switch (currentTier) {
+        case 1: return g_cfg.star1To2Sec;
+        case 2: return g_cfg.star2To3Sec;
+        case 3: return g_cfg.star3To4Sec;
+        case 4: return g_cfg.star4To5Sec;
+        default: return 0;
+    }
+}
+
+template <typename T> static bool SafeReadT(uintptr_t addr, T& out) {
+    out = T{};
+    return fast_mem::SafeReadT(addr, out);
+}
+static bool ValidateGameTimestamp(uintptr_t base, uint32_t& outTs) {
+    outTs = 0; IMAGE_DOS_HEADER dos{};
+    if (!SafeReadT(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) return false;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!SafeReadT(base + static_cast<uintptr_t>(dos.e_lfanew), nt) || nt.Signature != IMAGE_NT_SIGNATURE) return false;
+    outTs = nt.FileHeader.TimeDateStamp; return outTs == EXPECTED_PE_TIMESTAMP;
+}
+
+using FnResolveEntity = uintptr_t (*)(EntityRef*);
+using FnBuildRef      = EntityRef* (*)(void* pedObj, EntityRef* outRef, int mode);
+using FnSlotBool      = uint8_t (*)(uint32_t pedHandle);
+using FnSlotPtr       = void* (*)(uint32_t pedHandle);
+using FnIsPedACopEng  = bool (*)(void* lawComp, uint8_t);
+using FnAttachPedComp = void* (*)(void* ecsMgr, void* pedObj);
+using FnRaiseWanted   = void (*)(void* pedObj, int level, int flagA, int flagB, uint8_t attachDesc);
+using FnClearWanted   = void (*)(void* pedObj);
+using FnWantedThreshold = int (*)(int level);
+using FnResolveCrimeHash = void (*)(uint32_t* outHash, const uint32_t* desc);
+using FnCrimeReportInit = void* (*)(void* report);
+using FnCrimeReportSetup = void* (*)(void* report, uint32_t crimeHash, void* suspectPed, void* victimPed, void* a5, void* a6);
+using FnCapturePedDesc = void (*)(void* dst, void* pedObj, int a3, uint8_t a4, uint8_t a5);
+using FnCaptureVehDesc = void (*)(void* dst, void* pedObj, int a3);
+using FnCrimeReportFin = void (*)(void* report);
+using FnLawReportCrime = void (*)(void* report, void* witness);
+using FnCheckDispType  = bool (*)(void* copObj, uint32_t t940);
+using FnCanReassignOld = bool (*)(void* newInc, uint32_t copRaw, uint32_t oldIncId);
+using FnPercEntry      = void* (*)(void* percComp, void* targetPed);
+using FnLocalToWorld   = void (*)(const float* inLocal4, float* outWorld4);
+
+static FnResolveEntity g_fnResolve = nullptr;
+static FnBuildRef g_fnBuildRef = nullptr;
+static FnSlotBool g_fnIsLocalPlayer = nullptr;
+static FnSlotBool g_fnIsPlayerCompanion = nullptr;
+static FnSlotBool g_fnHasC4A = nullptr;
+static FnSlotPtr  g_fnGetC4A = nullptr;
+static FnSlotBool g_fnHasC40 = nullptr;
+static FnAttachPedComp g_fnAttachC4A = nullptr;
+static FnAttachPedComp g_fnAttachC40 = nullptr;
+static FnSlotPtr  g_fnGetLawComp = nullptr;
+static FnIsPedACopEng g_fnIsPedACop = nullptr;
+static FnRaiseWanted g_fnRaiseWanted = nullptr;
+static FnClearWanted g_fnClearWanted = nullptr;
+static FnWantedThreshold g_fnThreshold = nullptr;
+static FnResolveCrimeHash g_fnCrimeDescHash = nullptr;
+static FnCrimeReportInit g_fnReportInit = nullptr;
+static FnCrimeReportSetup g_fnReportSetup = nullptr;
+static FnCapturePedDesc g_fnCapturePedDesc = nullptr;
+static FnCaptureVehDesc g_fnCaptureVehDesc = nullptr;
+static FnCrimeReportFin g_fnReportFin = nullptr;
+static FnLawReportCrime g_fnReportCrime = nullptr;
+static FnSlotPtr        g_fnGetLawOrder = nullptr;
+static FnSlotPtr        g_fnGetCOrder = nullptr;
+static FnSlotPtr        g_fnGetIncident = nullptr;
+static FnSlotPtr        g_fnResolvePedByRaw = nullptr;
+static FnSlotPtr        g_fnGetPercComp = nullptr;
+static FnPercEntry      g_fnGetPercEntry = nullptr;
+static FnLocalToWorld   g_fnLocalToWorld = nullptr;
+static FnCheckDispType  g_fnOrigCheckDispType = nullptr;
+static FnCanReassignOld g_fnOrigCanReassign = nullptr;
+
+static bool IsPedACopFast(uint32_t rawSlot, const EntityRef& ref) {
+    if (g_fnGetLawComp && g_fnIsPedACop && rawSlot != 0) {
+        void* lawComp = g_fnGetLawComp(rawSlot);
+        if (lawComp) return g_fnIsPedACop(lawComp, 0);
+    }
+    return CallBoolE(N_IS_PED_A_COP, ref);
+}
+static bool DoesEntityExist(const EntityRef& e) { return CallBoolE(N_DOES_ENTITY_EXIST, e); }
+static bool IsPedAPlayer(const EntityRef& e) { return CallBoolE(N_IS_PED_A_PLAYER, e); }
+static bool IsPedDeadOrDying(const EntityRef& e) {
+    vh::nativeInit(N_IS_PED_DEAD_OR_DYING); PushEntity(e); vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall(); return r && ((r[0] & 0xFF) != 0);
+}
+static int GetPedWantedLevel(const EntityRef& e) { return CallIntE(N_GET_PLAYER_WANTED_LEVEL, e); }
+static int GetPedWantedScore(const EntityRef& e) { return CallIntE(N_GET_WANTED_SCORE, e); }
+static bool IsLawIncidentActive(const EntityRef& e) {
+    vh::nativeInit(N_IS_LAW_INCIDENT_ACTIVE); PushEntity(e); vh::nativePush64(0ULL); vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall(); return r && ((r[0] & 0xFF) != 0);
+}
+static void SetCanLawArrest(const EntityRef& e, bool can) {
+    vh::nativeInit(N_SET_CAN_LAW_ARREST_PED); PushEntity(e); vh::nativePush64(can ? 1ULL : 0ULL); vh::nativeCall();
+}
+static bool IsPedFleeing(const EntityRef& e) { return CallBoolE(N_IS_PED_FLEEING, e); }
+static bool IsPedRunning(const EntityRef& e) { return CallBoolE(N_IS_PED_RUNNING, e); }
+static bool IsPedSprinting(const EntityRef& e) { return CallBoolE(N_IS_PED_SPRINTING, e); }
+static bool IsPedCuffed(const EntityRef& e) { return CallBoolE(N_IS_PED_CUFFED, e); }
+static float GetEntitySpeed(const EntityRef& e) { return CallFloatE(N_GET_ENTITY_SPEED, e); }
+
+// v1.4/v1.10 vehicle escape helpers (same native layouts as ArrestNPC's verified wrappers).
+static bool IsPedInAnyVehicle(const EntityRef& ped, bool atGetIn = false) {
+    vh::nativeInit(N_IS_PED_IN_ANY_VEHICLE); PushEntity(ped);
+    vh::nativePush64(atGetIn ? 1ULL : 0ULL); vh::nativePush64(0ULL); vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall(); return r && ((r[0] & 0xFF) != 0);
+}
+static EntityRef GetVehiclePedIsIn(const EntityRef& ped, bool includeLast = false) {
+    if (!ped.Valid()) return EntityRef{};
+    vh::nativeInit(N_GET_VEHICLE_PED_IS_IN); PushEntity(ped);
+    vh::nativePush64(includeLast ? 1ULL : 0ULL);
+    uint64_t* r = vh::nativeCall(); return r ? EntityRef{r[0], r[1]} : EntityRef{};
+}
+static EntityRef GetPedInVehicleSeat(const EntityRef& veh, int seat) {
+    if (!veh.Valid()) return EntityRef{};
+    vh::nativeInit(N_GET_PED_IN_VEHICLE_SEAT); PushEntity(veh); PushInt(seat);
+    uint64_t* r = vh::nativeCall(); return r ? EntityRef{r[0], r[1]} : EntityRef{};
+}
+// v1.20 smooth non-waypoint CTaskVehicleFlee helpers (TASK_VEHICLE_MISSION_PED_TARGET, 0x0EA29A856BABAD72).
+static constexpr int COMBAT_ATTR_FLEE_WHILST_IN_VEHICLE = 65;
+static constexpr int VEHICLE_MISSION_FLEE = 8;
+// 0x003C003C: avoid cars/empty cars/peds/objects (0x3C) + normal road-network pathing (0xC0000)
+// + ignore police sirens/emergency pull-over (0x300000), while explicitly omitting
+// DF_GoOffRoadWhenAvoiding (0x100) and DF_DriveIntoOncomingTraffic (0x200).
+static constexpr uint32_t DRIVING_STYLE_ESCAPE_SMOOTH = 0x003C003Cu;
+static constexpr float DEFAULT_ESCAPE_SPEED_MPS = 20.0f; // ~72 km/h
+static constexpr float ESCAPE_DRIVER_AGGRESSIVENESS = 0.55f;
+
+static int GetActiveVehicleMissionType(const EntityRef& veh) {
+    if (!veh.Valid()) return 0;
+    return CallIntE(N_GET_ACTIVE_VEHICLE_MISSION_TYPE, veh);
+}
+static void SetDriverAggressiveness(const EntityRef& ped, float v) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_SET_DRIVER_AGGRESSIVENESS); PushEntity(ped); PushFloat(v); vh::nativeCall();
+}
+static void SetDriverAbility(const EntityRef& ped, float v) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_SET_DRIVER_ABILITY); PushEntity(ped); PushFloat(v); vh::nativeCall();
+}
+static void SetPedCombatAttribute(const EntityRef& ped, int attr, bool val) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_SET_PED_COMBAT_ATTRIBUTES); PushEntity(ped); PushInt(attr);
+    vh::nativePush64(val ? 1ULL : 0ULL); vh::nativeCall();
+}
+// Verified 12-slot layout for TASK_VEHICLE_MISSION_PED_TARGET (0x0EA29A856BABAD72):
+//   driver(2), veh(2), targetPed(2), missionType(1), speed(1), drivingStyle(1),
+//   targetReached(1), straightLineDist(1), driveAgainstTraffic(1)
+static void TaskVehicleFleePedTarget(const EntityRef& driver, const EntityRef& veh,
+                                     const EntityRef& targetPed, float speed, uint32_t style) {
+    vh::nativeInit(N_TASK_VEHICLE_MISSION_PED_TARGET);
+    PushEntity(driver);
+    PushEntity(veh);
+    PushEntity(targetPed);
+    PushInt(VEHICLE_MISSION_FLEE);
+    PushFloat(speed);
+    vh::nativePush64(static_cast<uint64_t>(style));
+    PushFloat(-1.0f);
+    PushFloat(1.0f);
+    vh::nativePush64(0ULL); // driveAgainstTraffic = false
+    vh::nativeCall();
+}
+
+struct PoolMeta { uintptr_t base = 0; uint32_t stride = 0; uint32_t count = 0; uintptr_t flags = 0; uint32_t mask = 0; };
+static bool ReadPoolMeta(uintptr_t poolPtrRva, PoolMeta& out) {
+    out = {}; uintptr_t poolObj = 0;
+    if (!SafeReadT(g_gameBase + poolPtrRva, poolObj) || !poolObj) return false;
+    if (!SafeReadT(poolObj + 0x00, out.base) || !out.base) return false;
+    if (!SafeReadT(poolObj + 0x08, out.stride) || out.stride == 0) return false;
+    if (!SafeReadT(poolObj + 0x0C, out.count) || out.count == 0 || out.count > 4096) return false;
+    if (!SafeReadT(poolObj + 0x28, out.flags) || !out.flags) return false;
+    SafeReadT(poolObj + 0x30, out.mask); return true;
+}
+
+static bool EnsureNpcLawComponents(uintptr_t pedObj, uint32_t rawSlot) {
+    if (!pedObj || !g_fnHasC4A || !g_fnGetC4A) return false;
+    if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(rawSlot)) return false;
+    if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(rawSlot)) return false;
+    uintptr_t ecsMgr = 0; if (!SafeReadT(g_gameBase + RVA_PED_ECS_MGR, ecsMgr) || !ecsMgr) return false;
+    if (!g_fnHasC4A(rawSlot)) {
+        if (!g_fnAttachC4A) return false;
+        void* c4a = g_fnAttachC4A(reinterpret_cast<void*>(ecsMgr), reinterpret_cast<void*>(pedObj));
+        if (!c4a) return false;
+        *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(c4a) + 0xCC64) |= 0x02;
+    }
+    if (!g_fnHasC40 || !g_fnHasC40(rawSlot)) { if (g_fnAttachC40) g_fnAttachC40(reinterpret_cast<void*>(ecsMgr), reinterpret_cast<void*>(pedObj)); }
+    return g_fnGetC4A(rawSlot) != nullptr;
+}
+static npc_wanted_report::Api MakeReportApi() {
+    npc_wanted_report::Api api{};
+    api.reportInit = g_fnReportInit; api.reportSetup = g_fnReportSetup; api.crimeDescHash = g_fnCrimeDescHash;
+    api.threshold = g_fnThreshold; api.capturePedDesc = g_fnCapturePedDesc; api.captureVehDesc = g_fnCaptureVehDesc;
+    api.reportFin = g_fnReportFin; api.reportCrime = g_fnReportCrime; return api;
+}
+
+static constexpr int MAX_TRACKS = 32;
+struct Track {
+    bool active = false;
+    uint32_t rawSlot = 0;
+    uintptr_t pedObj = 0;
+    EntityRef ref{};
+    DWORD startMs = 0;
+    DWORD lastSeenMs = 0;
+    DWORD lastRaiseAttemptMs = 0;
+    DWORD lastDispatchMs = 0;
+    DWORD nextDispatchIntervalMs = 0;
+    DWORD notFleeingSinceMs = 0;
+    bool notFleeingNoted = false;
+    bool nonLethalDownNoted = false;
+    DWORD lastEscapeLogMs = 0;
+    int lastTier = 1;
+    DWORD chaseSinceLastStarMs = 0;
+    DWORD lastChaseTickMs = 0;
+    int raiseAttemptsForTier = 0;
+    int dispatchCount = 0;
+};
+static Track g_tracks[MAX_TRACKS];
+
+// Whitelist suspect handles created by PursuitDispatch's own Shift+= test vehicle hotkey
+static constexpr int kTestPursuitWhitelistCap = 8;
+static uint32_t g_testPursuitSusSlots[kTestPursuitWhitelistCap] = {};
+static int      g_testPursuitSusNext = 0;
+
+static void RecordOwnTestPursuitSlot(uint32_t rawSlot) {
+    if (rawSlot == 0) return;
+    for (int i = 0; i < kTestPursuitWhitelistCap; ++i) {
+        if (g_testPursuitSusSlots[i] == rawSlot) return;
+    }
+    g_testPursuitSusSlots[g_testPursuitSusNext % kTestPursuitWhitelistCap] = rawSlot;
+    g_testPursuitSusNext = (g_testPursuitSusNext + 1) % kTestPursuitWhitelistCap;
+}
+
+static bool IsOwnTestPursuitSlot(uint32_t rawSlot) {
+    if (rawSlot == 0) return false;
+    for (int i = 0; i < kTestPursuitWhitelistCap; ++i) {
+        if (g_testPursuitSusSlots[i] == rawSlot) return true;
+    }
+    return false;
+}
+
+static constexpr int MAX_COP_SNAPS = 64;
+struct CopSnap {
+    uint32_t rawSlot = 0;
+    EntityRef ref{};
+    Vec3 pos{};
+};
+struct VehEscapeSlot {
+    bool active = false;
+    EntityRef veh{};
+    EntityRef driver{};
+    uint32_t targetCopSlot = 0;
+    DWORD lastSeenMs = 0;
+    DWORD lastTickMs = 0;
+    DWORD lastIssueMs = 0;
+    DWORD slowSinceMs = 0;
+    int issueCount = 0;
+};
+static VehEscapeSlot g_vehEscapes[MAX_TRACKS];
+
+static VehEscapeSlot* FindOrCreateVehEscape(const EntityRef& veh, DWORD nowMs) {
+    VehEscapeSlot* freeSlot = nullptr;
+    for (int i = 0; i < MAX_TRACKS; ++i) {
+        if (g_vehEscapes[i].active && g_vehEscapes[i].veh == veh) return &g_vehEscapes[i];
+        if (!g_vehEscapes[i].active && !freeSlot) freeSlot = &g_vehEscapes[i];
+    }
+    if (!freeSlot) {
+        // Evict oldest slot if saturated.
+        freeSlot = &g_vehEscapes[0];
+        for (int i = 1; i < MAX_TRACKS; ++i) {
+            if (g_vehEscapes[i].lastSeenMs < freeSlot->lastSeenMs) freeSlot = &g_vehEscapes[i];
+        }
+    }
+    *freeSlot = VehEscapeSlot{};
+    freeSlot->active = true;
+    freeSlot->veh = veh;
+    freeSlot->lastSeenMs = nowMs;
+    return freeSlot;
+}
+static void ClearAllVehEscapes() {
+    for (int i = 0; i < MAX_TRACKS; ++i) g_vehEscapes[i] = VehEscapeSlot{};
+}
+static const CopSnap* FindNearestCop(const CopSnap* cops, int copCount, const Vec3& fromPos, float maxRangeSq, float& outDist) {
+    const CopSnap* best = nullptr;
+    float bestDistSq = maxRangeSq;
+    for (int i = 0; i < copCount; ++i) {
+        const float dx = cops[i].pos.x - fromPos.x;
+        const float dy = cops[i].pos.y - fromPos.y;
+        const float dz = cops[i].pos.z - fromPos.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= bestDistSq) {
+            bestDistSq = d2;
+            best = &cops[i];
+        }
+    }
+    outDist = best ? std::sqrt(bestDistSq) : -1.0f;
+    return best;
+}
+
+static Track* FindTrackBySlot(uint32_t rawSlot) {
+    for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active && g_tracks[i].rawSlot == rawSlot) return &g_tracks[i];
+    return nullptr;
+}
+static Track* FindFreeTrack() {
+    for (int i = 0; i < MAX_TRACKS; ++i) if (!g_tracks[i].active) return &g_tracks[i];
+    return nullptr;
+}
+static void CleanupTrack(Track& t, DWORD nowMs, const char* reason, bool clearWanted = false) {
+    if (!t.active) return;
+    DWORD elapsed = nowMs - t.startMs;
+    if (clearWanted && g_fnClearWanted && t.pedObj != 0 && DoesEntityExist(t.ref)) {
+        g_fnClearWanted(reinterpret_cast<void*>(t.pedObj));
+        LogMsg("[CLEAR] slotraw=0x%X cleared wanted/incident on track end (reason=%s)", t.rawSlot, reason);
+    }
+    LogMsg("[PURSUIT] END slotraw=0x%X ref=0x%llX elapsed=%lums dispatches=%d reason=%s",
+           t.rawSlot, static_cast<unsigned long long>(t.ref.lo), static_cast<unsigned long>(elapsed), t.dispatchCount, reason);
+    t = Track{};
+}
+static uint64_t g_rngState = 0;
+static DWORD RollNextDispatchIntervalMs() {
+    if (g_rngState == 0) {
+        g_rngState = GetTickCount64() ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 16) ^ 0x9E3779B97F4A7C15ULL;
+    }
+    uint64_t x = g_rngState;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    g_rngState = x;
+    uint64_t r = x * 0x2545F4914F6CDD1DULL;
+    const DWORD minMs = static_cast<DWORD>(g_cfg.dispatchIntervalMinSec) * 1000u;
+    const DWORD maxMs = static_cast<DWORD>(g_cfg.dispatchIntervalMaxSec) * 1000u;
+    if (maxMs <= minMs) return minMs;
+    const DWORD span = maxMs - minMs + 1u;
+    return minMs + static_cast<DWORD>(r % span);
+}
+static bool g_autoDispatchGatePatched[kAutoDispatchGateCount] = {};
+static uint8_t g_origAutoDispatchGateBytes[kAutoDispatchGateCount][5] = {};
+static int g_autoDispatchPatchedCount = 0;
+
+static std::atomic<bool>     g_missionSuspended{false};
+static std::atomic<int>      g_recruitHookActive{0};
+static std::atomic<uint32_t> g_statIdleCopUnlocked{0};
+static std::atomic<uint32_t> g_statStaleOrderReassigned{0};
+
+static void*   g_recruitStubPage = nullptr;
+static bool    g_idleCopGatePatched = false;
+static uint8_t g_origIdleCopGateBytes[5] = {};
+static bool    g_staleOrdGatePatched = false;
+static uint8_t g_origStaleOrdGateBytes[5] = {};
+
+// Atomic 5-byte E8 callsite patcher: when opcode 0xE8 is unchanged and callAddr+1..callAddr+4
+// stay within one 64-byte cache line, LOCK XCHG swaps rel32 atomically with zero instruction tearing.
+static bool WriteCallsite5Atomic(const char* name, uintptr_t callAddr, const uint8_t bytes5[5]) {
+    const uint8_t curOp = *reinterpret_cast<const uint8_t*>(callAddr);
+    if (curOp != 0xE8 || bytes5[0] != 0xE8) {
+        LogMsg("[PATCH] %s unexpected opcode 0x%02X at 0x%llX", name, curOp, (unsigned long long)callAddr);
+        return false;
+    }
+    if ((((callAddr + 1u) ^ (callAddr + 4u)) & ~static_cast<uintptr_t>(63u)) != 0u) {
+        LogMsg("[PATCH] %s rel32 crosses 64B cache line at 0x%llX — refusing non-atomic write", name, (unsigned long long)callAddr);
+        return false;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(callAddr + 1u), 4u, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        LogMsg("[PATCH] %s VirtualProtect failed at 0x%llX (err=%lu)", name, (unsigned long long)(callAddr + 1u), GetLastError());
+        return false;
+    }
+    LONG newRel32 = 0;
+    std::memcpy(&newRel32, bytes5 + 1, sizeof(newRel32));
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(callAddr + 1u), newRel32);
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<LPVOID>(callAddr + 1u), 4u, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(callAddr), 5);
+    return true;
+}
+
+static void* AllocNearExecutablePage(uintptr_t centerAddr) {
+    const uintptr_t gran = 0x10000ULL;
+    const uintptr_t maxSpan = 0x60000000ULL; // ±1.5 GB keeps all game .text callsites in rel32 range
+    const uintptr_t minAddr = (centerAddr > maxSpan + 0x100000ULL) ? (centerAddr - maxSpan) : 0x100000ULL;
+    const uintptr_t maxAddr = centerAddr + maxSpan;
+    for (uintptr_t probe = (centerAddr & ~(gran - 1)); probe < maxAddr; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(probe), &mbi, sizeof(mbi))) break;
+        if (mbi.State == MEM_FREE && mbi.RegionSize >= gran) {
+            uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
+            if (cand >= minAddr && cand + 0x1000ULL <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
+                void* p = VirtualAlloc(reinterpret_cast<LPVOID>(cand), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                if (p) return p;
+            }
+        }
+        uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= probe) break;
+        probe = next;
+    }
+    for (uintptr_t probe = (centerAddr & ~(gran - 1)); probe > minAddr; ) {
+        uintptr_t back = (probe > gran) ? (probe - gran) : 0;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(back), &mbi, sizeof(mbi))) break;
+        if (mbi.State == MEM_FREE && mbi.RegionSize >= gran) {
+            uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
+            if (cand >= minAddr && cand + 0x1000ULL <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
+                void* p = VirtualAlloc(reinterpret_cast<LPVOID>(cand), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                if (p) return p;
+            }
+        }
+        uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (base >= probe) break;
+        probe = base;
+    }
+    return nullptr;
+}
+
+// Engine-thread hook for Gate 5 (0x00B2F4D0 inside SUB_B2F490):
+// NEVER uses FastMem (unsynchronized static cache) or stdio; uses direct reads on engine-validated pointers only.
+static bool Hook_CheckDispatchType_B2F4D0(void* copObj, uint32_t t940) {
+    g_recruitHookActive.fetch_add(1, std::memory_order_acq_rel);
+    bool blocked = g_fnOrigCheckDispType ? g_fnOrigCheckDispType(copObj, t940) : false;
+    if (blocked &&
+        g_cfg.freeroamIdleCopRecruit &&
+        !g_missionSuspended.load(std::memory_order_acquire) &&
+        (t940 == 3u || t940 == 4u) &&
+        copObj != nullptr) {
+        const uintptr_t copAddr = reinterpret_cast<uintptr_t>(copObj);
+        const uint32_t e8 = *reinterpret_cast<const uint32_t*>(copAddr + 0xE8);
+        const uint32_t popType = (e8 >> 18) & 0xFu;
+        // Strictly allow ambient/patrol/dispatch population (1..5); never touch permanent (6) or mission/random-event (7) peds.
+        if (popType >= 1u && popType <= 5u) {
+            const uint32_t copRaw = *reinterpret_cast<const uint32_t*>(copAddr + 0x9C);
+            void* loc = (copRaw != 0 && g_fnGetLawOrder) ? g_fnGetLawOrder(copRaw) : nullptr;
+            bool isIdle = (loc == nullptr);
+            if (loc != nullptr) {
+                const uint8_t queued = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(loc) + 0x30);
+                const uint32_t ordId = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(loc) + 0x14);
+                void* curOrd = (ordId != 0 && g_fnGetCOrder) ? g_fnGetCOrder(ordId) : nullptr;
+                isIdle = (queued == 0u && curOrd == nullptr);
+            }
+            if (isIdle) {
+                // Returning false skips 0x140B2F52A (cmp edi, 3) and falls into 0x140B2F4D9,
+                // where the engine STILL enforces popType (1..5) and c820 (world-event/script lock) checks.
+                blocked = false;
+                g_statIdleCopUnlocked.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    g_recruitHookActive.fetch_sub(1, std::memory_order_acq_rel);
+    return blocked;
+}
+
+// Engine-thread hook for Gate 6 (0x053225CB inside CanRecruitPedToIncident):
+// Allows freeroam cops stuck on ended/unwanted/searching/distant COrders to switch to a closer active incident.
+// Returning true still flows through 0x145322561 -> 0x1405E1040 -> SUB_B2F490 (popType 1..5 + c820 guards).
+static bool Hook_CanReassignFromOldInc(void* newInc, uint32_t copRaw, uint32_t oldIncId) {
+    g_recruitHookActive.fetch_add(1, std::memory_order_acq_rel);
+    bool allow = g_fnOrigCanReassign ? g_fnOrigCanReassign(newInc, copRaw, oldIncId) : false;
+    if (!allow &&
+        g_cfg.freeroamStaleOrderReassign &&
+        !g_missionSuspended.load(std::memory_order_acquire) &&
+        newInc != nullptr &&
+        copRaw != 0 &&
+        g_fnGetIncident != nullptr &&
+        g_fnResolvePedByRaw != nullptr) {
+        void* copObj = g_fnResolvePedByRaw(copRaw);
+        if (copObj != nullptr) {
+            const uintptr_t copAddr = reinterpret_cast<uintptr_t>(copObj);
+            const uint32_t e8 = *reinterpret_cast<const uint32_t*>(copAddr + 0xE8);
+            const uint32_t popType = (e8 >> 18) & 0xFu;
+            // Strictly exclude permanent (6) and mission/random-event (7) cops.
+            if (popType >= 1u && popType <= 5u) {
+                void* oldInc = g_fnGetIncident(oldIncId);
+                if (oldInc == nullptr) {
+                    // Orphaned/non-incident order: let SUB_B2F490 decide (enforces popType + c820 + patrol preemptability).
+                    allow = true;
+                } else if (oldInc != newInc) {
+                    const uintptr_t oldAddr = reinterpret_cast<uintptr_t>(oldInc);
+                    const uintptr_t newAddr = reinterpret_cast<uintptr_t>(newInc);
+                    const uint32_t oldType = *reinterpret_cast<const uint32_t*>(oldAddr + 0x2B58);
+                    if (oldType == 1u) { // LAW incident only
+                        const uint32_t oldSusRaw = *reinterpret_cast<const uint32_t*>(oldAddr + 0x2A78);
+                        void* oldSusObj = (oldSusRaw != 0) ? g_fnResolvePedByRaw(oldSusRaw) : nullptr;
+                        bool oldSusAliveAndWanted = false;
+                        if (oldSusObj != nullptr) {
+                            const bool oldDeadBit = ((*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(oldSusObj) + 0x37)) & 1u) != 0;
+                            void* oldC4A = g_fnGetC4A ? g_fnGetC4A(oldSusRaw) : nullptr;
+                            const int32_t oldWL = oldC4A ? *reinterpret_cast<const int32_t*>(reinterpret_cast<uintptr_t>(oldC4A) + 0x5F2C) : 0;
+                            oldSusAliveAndWanted = (!oldDeadBit && oldWL > 0);
+                        }
+                        if (!oldSusAliveAndWanted) {
+                            // Rule A: old incident's suspect is dead, gone, arrested, or no longer wanted -> stale COrder!
+                            allow = true;
+                        } else if (g_fnLocalToWorld != nullptr) {
+                            alignas(16) float localPos[4] = {};
+                            alignas(16) float copWorld[4] = {};
+                            std::memcpy(localPos, reinterpret_cast<const void*>(copAddr + 0x70), sizeof(localPos));
+                            g_fnLocalToWorld(localPos, copWorld);
+
+                            const float* oldPos = reinterpret_cast<const float*>(oldAddr + 0x2AD0);
+                            const float* newPos = reinterpret_cast<const float*>(newAddr + 0x2AD0);
+                            const float odx = oldPos[0] - copWorld[0];
+                            const float ody = oldPos[1] - copWorld[1];
+                            const float odz = oldPos[2] - copWorld[2];
+                            const float ndx = newPos[0] - copWorld[0];
+                            const float ndy = newPos[1] - copWorld[1];
+                            const float ndz = newPos[2] - copWorld[2];
+                            const float distOld = std::sqrt(odx * odx + ody * ody + odz * odz);
+                            const float distNew = std::sqrt(ndx * ndx + ndy * ndy + ndz * ndz);
+                            if (std::isfinite(distOld) && std::isfinite(distNew)) {
+                                const bool oldSearching = ((*reinterpret_cast<const uint8_t*>(oldAddr + 0xB26E)) & 1u) != 0;
+                                const bool oldIsPlayer = (oldSusRaw != 0 && g_fnIsLocalPlayer && g_fnIsLocalPlayer(oldSusRaw) != 0);
+                                // Never pull cops off an active close-range player chase.
+                                if (!(oldIsPlayer && !oldSearching && distOld <= 85.0f)) {
+                                    if (oldSearching && distNew <= 70.0f && (distNew + 20.0f) < distOld) {
+                                        // Rule B: old incident is in unspotted search mode and new incident is significantly closer.
+                                        allow = true;
+                                    } else if (distOld >= 75.0f && distNew <= 60.0f && (distNew + 25.0f) < distOld) {
+                                        // Rule C: old incident has moved far away while new incident is right next to this cop.
+                                        allow = true;
+                                    } else if (distNew <= 45.0f && (distNew + 15.0f) < distOld &&
+                                               g_fnGetPercComp && g_fnGetPercEntry) {
+                                        // Rule D: cop has direct LOS awareness of the closer new suspect (even before full 0x40 match).
+                                        const uint32_t newSusRaw = *reinterpret_cast<const uint32_t*>(newAddr + 0x2A78);
+                                        void* newSusObj = (newSusRaw != 0) ? g_fnResolvePedByRaw(newSusRaw) : nullptr;
+                                        void* perc = g_fnGetPercComp(copRaw);
+                                        void* entry = (perc && newSusObj) ? g_fnGetPercEntry(perc, newSusObj) : nullptr;
+                                        if (entry) {
+                                            const uint8_t fl215 = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(entry) + 0x215);
+                                            const int32_t los208 = *reinterpret_cast<const int32_t*>(reinterpret_cast<uintptr_t>(entry) + 0x208);
+                                            if ((fl215 & 0x02u) != 0 && los208 < 3) {
+                                                allow = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (allow) {
+            g_statStaleOrderReassigned.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    g_recruitHookActive.fetch_sub(1, std::memory_order_acq_rel);
+    return allow;
+}
+
+static bool EnsureRecruitHookStubs(uintptr_t& outStubIdle, uintptr_t& outStubReassign) {
+    outStubIdle = 0;
+    outStubReassign = 0;
+    if (!g_gameBase) return false;
+    if (!g_recruitStubPage) {
+        void* page = AllocNearExecutablePage(g_gameBase + 0x02800000ULL);
+        if (!page) {
+            LogMsg("[PATCH] Failed to allocate near executable stub page for freeroam recruit hooks");
+            return false;
+        }
+        uint8_t* code = static_cast<uint8_t*>(page);
+        auto writeJmpStub = [](uint8_t* dst, uintptr_t targetFn) {
+            dst[0] = 0xFF;
+            dst[1] = 0x25;
+            std::memset(dst + 2, 0, 4);
+            const uint64_t addr64 = static_cast<uint64_t>(targetFn);
+            std::memcpy(dst + 6, &addr64, sizeof(addr64));
+        };
+        writeJmpStub(code + 0x00, reinterpret_cast<uintptr_t>(&Hook_CheckDispatchType_B2F4D0));
+        writeJmpStub(code + 0x20, reinterpret_cast<uintptr_t>(&Hook_CanReassignFromOldInc));
+        FlushInstructionCache(GetCurrentProcess(), page, 0x40);
+        g_recruitStubPage = page;
+        LogMsg("[PATCH] Allocated near recruit stub page at 0x%llX (idle=+0x00, reassign=+0x20)",
+               (unsigned long long)reinterpret_cast<uintptr_t>(page));
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_recruitStubPage);
+    outStubIdle = base + 0x00;
+    outStubReassign = base + 0x20;
+    return true;
+}
+
+static void FreeRecruitHookStubs() {
+    if (!g_recruitStubPage) return;
+    for (int i = 0; i < 200 && g_recruitHookActive.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(1);
+    }
+    if (g_recruitHookActive.load(std::memory_order_acquire) == 0) {
+        VirtualFree(g_recruitStubPage, 0, MEM_RELEASE);
+        g_recruitStubPage = nullptr;
+    }
+}
+
+static bool InstallSingleCallRedirect(const char* name, uintptr_t ctxRva, uintptr_t callRva,
+                                      const uint8_t* expectedCtx, size_t expectedLen,
+                                      uintptr_t targetAddr, bool& installedFlag, uint8_t origBytes[5]) {
+    if (installedFlag) return true;
+    if (!g_gameBase || !targetAddr) return false;
+    const uintptr_t ctxAddr  = g_gameBase + ctxRva;
+    const uintptr_t callAddr = g_gameBase + callRva;
+    if (std::memcmp(reinterpret_cast<const void*>(ctxAddr), expectedCtx, expectedLen) != 0) {
+        LogMsg("[PATCH] %s context mismatch at 0x%08X — skipped", name, static_cast<unsigned>(ctxRva));
+        return false;
+    }
+    const int64_t delta = static_cast<int64_t>(targetAddr) - static_cast<int64_t>(callAddr + 5);
+    if (delta < INT32_MIN || delta > INT32_MAX) {
+        LogMsg("[PATCH] %s rel32 out of range — skipped", name);
+        return false;
+    }
+    std::memcpy(origBytes, reinterpret_cast<const void*>(callAddr), 5);
+    uint8_t patch[5] = { 0xE8, 0, 0, 0, 0 };
+    const int32_t rel32 = static_cast<int32_t>(delta);
+    std::memcpy(patch + 1, &rel32, 4);
+    if (!WriteCallsite5Atomic(name, callAddr, patch)) {
+        return false;
+    }
+    installedFlag = true;
+    LogMsg("[PATCH] %s at 0x%08X redirected -> 0x%llX (rel=0x%08X)",
+           name, static_cast<unsigned>(callRva), (unsigned long long)targetAddr, static_cast<unsigned>(rel32));
+    return true;
+}
+
+static void RestoreSingleCallRedirect(const char* name, uintptr_t callRva, bool& installedFlag, const uint8_t origBytes[5]) {
+    if (!installedFlag || !g_gameBase) return;
+    const uintptr_t callAddr = g_gameBase + callRva;
+    if (!WriteCallsite5Atomic(name, callAddr, origBytes)) {
+        LogMsg("[PATCH] FAILED to restore %s at 0x%08X — keeping installed state for retry", name, static_cast<unsigned>(callRva));
+        return;
+    }
+    installedFlag = false;
+    LogMsg("[PATCH] Restored %s at 0x%08X", name, static_cast<unsigned>(callRva));
+}
+
+static bool AnyEnginePatchInstalled() {
+    for (size_t i = 0; i < kAutoDispatchGateCount; ++i) {
+        if (g_autoDispatchGatePatched[i]) return true;
+    }
+    return g_idleCopGatePatched || g_staleOrdGatePatched;
+}
+
+static bool InstallNativeAutoDispatchPatch() {
+    if (!g_gameBase) return false;
+    int count = 0;
+    if (g_cfg.nativeAutoDispatchPatch) {
+        for (size_t i = 0; i < kAutoDispatchGateCount; ++i) {
+            const auto& g = kAutoDispatchGates[i];
+            if (InstallSingleCallRedirect(g.name, g.contextRva, g.callsiteRva,
+                                          g.expectedContext, g.expectedLen,
+                                          g_gameBase + RVA_HAS_PED_C4A,
+                                          g_autoDispatchGatePatched[i], g_origAutoDispatchGateBytes[i])) {
+                ++count;
+            }
+        }
+    }
+    g_autoDispatchPatchedCount = count;
+
+    if (g_cfg.freeroamIdleCopRecruit || g_cfg.freeroamStaleOrderReassign) {
+        uintptr_t stubIdle = 0, stubReassign = 0;
+        if (EnsureRecruitHookStubs(stubIdle, stubReassign)) {
+            if (g_cfg.freeroamIdleCopRecruit) {
+                InstallSingleCallRedirect("IdleDispatchedCopRecruit",
+                                          RVA_CTX_IDLE_COP_RECRUIT, RVA_CALL_IDLE_COP_RECRUIT,
+                                          EXPECTED_GATE5_IDLE_COP_RECRUIT, sizeof(EXPECTED_GATE5_IDLE_COP_RECRUIT),
+                                          stubIdle, g_idleCopGatePatched, g_origIdleCopGateBytes);
+            }
+            if (g_cfg.freeroamStaleOrderReassign) {
+                InstallSingleCallRedirect("StaleOrderReassign",
+                                          RVA_CTX_STALE_ORD_REASSIGN, RVA_CALL_STALE_ORD_REASSIGN,
+                                          EXPECTED_GATE6_STALE_ORD_REASSIGN, sizeof(EXPECTED_GATE6_STALE_ORD_REASSIGN),
+                                          stubReassign, g_staleOrdGatePatched, g_origStaleOrdGateBytes);
+            }
+        }
+    }
+    return (count > 0) || g_idleCopGatePatched || g_staleOrdGatePatched;
+}
+
+static void RestoreNativeAutoDispatchPatch() {
+    if (!g_gameBase) return;
+    RestoreSingleCallRedirect("StaleOrderReassign", RVA_CALL_STALE_ORD_REASSIGN, g_staleOrdGatePatched, g_origStaleOrdGateBytes);
+    RestoreSingleCallRedirect("IdleDispatchedCopRecruit", RVA_CALL_IDLE_COP_RECRUIT, g_idleCopGatePatched, g_origIdleCopGateBytes);
+    int remaining = 0;
+    for (size_t i = 0; i < kAutoDispatchGateCount; ++i) {
+        const auto& g = kAutoDispatchGates[i];
+        RestoreSingleCallRedirect(g.name, g.callsiteRva, g_autoDispatchGatePatched[i], g_origAutoDispatchGateBytes[i]);
+        if (g_autoDispatchGatePatched[i]) ++remaining;
+    }
+    g_autoDispatchPatchedCount = remaining;
+}
+
+static bool DispatchToSuspect(Track& t, DWORD nowMs, const char* reason) {
+    if (!g_cfg.manualDispatchEnabled) return false;
+    if (g_cfg.maxDispatchRequests > 0 && t.dispatchCount >= g_cfg.maxDispatchRequests) return false;
+    Vec3 pos = Native_GetEntityCoords(t.ref);
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return false;
+    ++t.dispatchCount;
+    t.lastDispatchMs = nowMs;
+    t.nextDispatchIntervalMs = RollNextDispatchIntervalMs();
+    int inc = Native_CreateLawDispatchResponseForCoords(t.ref, pos);
+    const char* anchor = "npc";
+    if (inc >= 0) {
+        LogMsg("[DISPATCH] request#%d incId=%d anchor=%s pos=(%.1f,%.1f,%.1f) reason=%s elapsed=%lums nextIn=%.1fs",
+               t.dispatchCount, inc, anchor, pos.x, pos.y, pos.z, reason,
+               static_cast<unsigned long>(nowMs - t.startMs),
+               static_cast<double>(t.nextDispatchIntervalMs) / 1000.0);
+        return true;
+    }
+    LogMsg("[DISPATCH] request#%d FAILED incId=%d pos=(%.1f,%.1f,%.1f) reason=%s nextIn=%.1fs",
+           t.dispatchCount, inc, pos.x, pos.y, pos.z, reason,
+           static_cast<double>(t.nextDispatchIntervalMs) / 1000.0);
+    return false;
+}
+static bool RaiseSuspectStars(Track& t, int target, DWORD nowMs, const char* reason) {
+    int wlBefore = GetPedWantedLevel(t.ref);
+    if (wlBefore >= target) return true;
+    t.lastRaiseAttemptMs = nowMs;
+    ++t.raiseAttemptsForTier;
+    const bool wantLog = g_cfg.debugLog && g_logFile;
+    int scBefore = wantLog ? GetPedWantedScore(t.ref) : 0;
+    bool c4aOk = EnsureNpcLawComponents(t.pedObj, t.rawSlot);
+    void* c4a = (c4aOk && g_fnGetC4A) ? g_fnGetC4A(t.rawSlot) : nullptr;
+    SetCanLawArrest(t.ref, true);
+    bool reportOk = false; int delta = 0; const char* method = "none";
+    if (c4a) {
+        auto api = MakeReportApi();
+        reportOk = npc_wanted_report::SubmitBlueCircleReportWithNpcDesc(api, reinterpret_cast<void*>(t.pedObj), c4a,
+               target, g_cfg.attachDescription, &delta);
+        method = "CCrimeReport";
+    }
+    int wlAfter = GetPedWantedLevel(t.ref);
+    if (wlAfter < target && g_fnRaiseWanted) {
+        g_fnRaiseWanted(reinterpret_cast<void*>(t.pedObj), target, 1, 1, g_cfg.attachDescription ? 1 : 0);
+        method = reportOk ? "CCrimeReport+RaiseWanted" : "RaiseWanted";
+        reportOk = true;
+        wlAfter = GetPedWantedLevel(t.ref);
+    }
+    const bool ok = (wlAfter >= target);
+    if (wantLog) {
+        int scAfter = GetPedWantedScore(t.ref);
+        LogMsg("[STAR] slotraw=0x%X target=%d wanted=%d->%d score=%d->%d method=%s ok=%d delta=%d reason=%s elapsed=%lums",
+               t.rawSlot, target, wlBefore, wlAfter, scBefore, scAfter, method, ok ? 1 : 0, delta, reason,
+               static_cast<unsigned long>(nowMs - t.startMs));
+    }
+    return ok;
+}
+
+// Smooth non-waypoint CTaskVehicleFlee (TASK_VEHICLE_MISSION_PED_TARGET, missionType=8).
+static bool MaintainVehicleEscape(Track& t, const EntityRef& ref, DWORD nowMs, const CopSnap* cops, int copCount) {
+    if (!g_cfg.escapeTaskEnabled) return false;
+    if (!IsPedInAnyVehicle(ref, false)) return false;
+    const EntityRef veh = GetVehiclePedIsIn(ref, false);
+    if (!veh.Valid()) return false;
+    const EntityRef driver = GetPedInVehicleSeat(veh, -1);
+    const bool targetIsDriver = driver.Valid() && driver == ref;
+    const bool otherDriver = driver.Valid() && !targetIsDriver;
+    if (!driver.Valid() || IsPedDeadOrDying(driver) || IsPedAPlayer(driver) || (otherDriver && IsPedACopFast(0, driver))) {
+        if (g_cfg.debugLog && g_logFile && (nowMs - t.lastEscapeLogMs) >= 5000u) {
+            t.lastEscapeLogMs = nowMs;
+            LogMsg("[ESCAPE] skipped: driver unavailable/player/cop targetSlot=0x%X driver=0x%llX veh=0x%llX vSpeed=%.1f",
+                   t.rawSlot, static_cast<unsigned long long>(driver.lo), static_cast<unsigned long long>(veh.lo), GetEntitySpeed(veh));
+        }
+        return false;
+    }
+    VehEscapeSlot* vs = FindOrCreateVehEscape(veh, nowMs);
+    vs->lastSeenMs = nowMs;
+    if (vs->issueCount > 0 && vs->lastTickMs == nowMs && (driver == vs->driver)) {
+        return true;
+    }
+    vs->lastTickMs = nowMs;
+
+    const float vSpeed = GetEntitySpeed(veh);
+    if (vSpeed < g_cfg.fleeSpeedMin) {
+        if (vs->slowSinceMs == 0) vs->slowSinceMs = nowMs;
+    } else {
+        vs->slowSinceMs = 0;
+    }
+    const int activeMission = GetActiveVehicleMissionType(veh);
+    const bool driverChanged = !(driver == vs->driver);
+    const DWORD sinceIssue = (vs->issueCount > 0) ? (nowMs - vs->lastIssueMs) : 0xFFFFFFFFu;
+    const Vec3 vehPos = Native_GetEntityCoords(veh);
+    float nearCopDist = -1.0f;
+    const CopSnap* nearCop = FindNearestCop(cops, copCount, vehPos, 250.0f * 250.0f, nearCopDist);
+
+    const char* why = nullptr;
+    if (vs->issueCount == 0 || driverChanged) {
+        why = "initial";
+    } else if (activeMission != VEHICLE_MISSION_FLEE && sinceIssue >= 1500u) {
+        why = "mission_lost";
+    } else if (vs->targetCopSlot == 0 && nearCop != nullptr && sinceIssue >= 3000u) {
+        why = "cop_acquired";
+    } else if (g_cfg.escapeReissueMs > 0 && vs->slowSinceMs != 0) {
+        const DWORD minStallMs = (static_cast<DWORD>(g_cfg.escapeReissueMs) < 6000u)
+                                     ? 6000u
+                                     : static_cast<DWORD>(g_cfg.escapeReissueMs);
+        if ((nowMs - vs->slowSinceMs) >= minStallMs && sinceIssue >= 6000u) {
+            why = "slow_reissue";
+        }
+    }
+    if (!why) return true;
+
+    EntityRef fleeTarget{};
+    const char* fleeTargetKind = "none";
+    if (nearCop && nearCop->ref.Valid()) {
+        fleeTarget = nearCop->ref;
+        fleeTargetKind = "cop";
+    } else {
+        fleeTarget = CallEntity0(N_PLAYER_PED_ID);
+        fleeTargetKind = "player";
+    }
+    if (!fleeTarget.Valid()) return false;
+
+    const float wantSpeed = (g_cfg.escapeSpeed > 0.0f) ? g_cfg.escapeSpeed : DEFAULT_ESCAPE_SPEED_MPS;
+    SetDriverAggressiveness(driver, ESCAPE_DRIVER_AGGRESSIVENESS);
+    SetDriverAbility(driver, 1.0f);
+    SetPedCombatAttribute(driver, COMBAT_ATTR_FLEE_WHILST_IN_VEHICLE, true);
+    TaskVehicleFleePedTarget(driver, veh, fleeTarget, wantSpeed, DRIVING_STYLE_ESCAPE_SMOOTH);
+
+    ++vs->issueCount;
+    vs->driver = driver;
+    vs->targetCopSlot = (nearCop && nearCop->ref.Valid()) ? nearCop->rawSlot : 0;
+    vs->lastIssueMs = nowMs;
+    vs->slowSinceMs = 0;
+    t.lastEscapeLogMs = nowMs;
+    if (g_cfg.debugLog && g_logFile) {
+        char wantBuf[32];
+        if (g_cfg.escapeSpeed > 0.0f) snprintf(wantBuf, sizeof(wantBuf), "%.1f", g_cfg.escapeSpeed);
+        else snprintf(wantBuf, sizeof(wantBuf), "%.1f(default)", DEFAULT_ESCAPE_SPEED_MPS);
+        const int missionAfter = GetActiveVehicleMissionType(veh);
+        LogMsg("[ESCAPE] task=%s mode=smooth_flee(target=%s) targetSlot=0x%X seat=%s driver=0x%llX veh=0x%llX copSlot=0x%X copDist=%.1f mission=%d->%d vSpeed=%.1f wantSpeed=%s style=0x%X count=%d elapsed=%lums",
+               why, fleeTargetKind, t.rawSlot, targetIsDriver ? "driver" : "other_driver",
+               static_cast<unsigned long long>(driver.lo), static_cast<unsigned long long>(veh.lo),
+               vs->targetCopSlot, nearCopDist, activeMission, missionAfter,
+               vSpeed, wantBuf, DRIVING_STYLE_ESCAPE_SMOOTH, vs->issueCount,
+               static_cast<unsigned long>(nowMs - t.startMs));
+    }
+    return true;
+}
+
+static void TickPursuit(DWORD nowMs, uint64_t now64) {
+    static DWORD s_lastNoDriverSkipLogMs = 0;
+    PoolMeta pp{};
+    if (!ReadPoolMeta(RVA_PED_POOL, pp)) return;
+    EntityRef playerPed = CallEntity0(N_PLAYER_PED_ID);
+    EntityRef secondaryPed = CallEntity0(N_SECONDARY_PLAYER_PED);
+    uintptr_t playerObj = 0, secondaryObj = 0;
+    uint32_t secondaryRaw = 0;
+    if (g_fnResolve) {
+        if (playerPed.Valid()) {
+            EntityRef pr = playerPed;
+            playerObj = g_fnResolve(&pr);
+        }
+        if (secondaryPed.Valid()) {
+            EntityRef sr = secondaryPed;
+            secondaryObj = g_fnResolve(&sr);
+            if (secondaryObj > 0x10000ULL) SafeReadT(secondaryObj + 0x9C, secondaryRaw);
+        }
+    }
+    const uint32_t playerRelGrp = playerPed.Valid() ? CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, playerPed) : 0u;
+    uint32_t limit = pp.count < 1024u ? pp.count : 1024u;
+    CopSnap cops[MAX_COP_SNAPS];
+    int copCount = 0;
+    bool copsBuilt = false;
+    auto ensureCops = [&]() {
+        if (copsBuilt) return;
+        copsBuilt = true;
+        if (!g_cfg.escapeTaskEnabled || !g_fnBuildRef) return;
+        for (uint32_t ci = 0; ci < limit && copCount < MAX_COP_SNAPS; ++ci) {
+            if (pp.flags > 0x10000ULL && pp.mask != 0) {
+                uint32_t fl = 0; if (!SafeReadT(pp.flags + static_cast<uintptr_t>(ci) * 4, fl)) continue;
+                if ((fl & pp.mask) != pp.mask) continue;
+            }
+            uintptr_t pedObj = pp.base + static_cast<uintptr_t>(ci) * pp.stride;
+            uint32_t rawSlot = 0;
+            if (!SafeReadT(pedObj + 0x9C, rawSlot) || rawSlot == 0) continue;
+            if (entity_script_guard::IsProtectedCopPed(g_gameBase, pedObj, rawSlot)) continue;
+            bool preCop = false;
+            if (g_fnGetLawComp && g_fnIsPedACop) {
+                void* lc = g_fnGetLawComp(rawSlot);
+                if (!lc || !g_fnIsPedACop(lc, 0)) continue;
+                preCop = true;
+            }
+            EntityRef ref{};
+            g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+            if (!ref.Valid() || !DoesEntityExist(ref)) continue;
+            if ((!preCop && !IsPedACopFast(rawSlot, ref)) || IsPedDeadOrDying(ref)) continue;
+            Vec3 cpos = Native_GetEntityCoords(ref);
+            if (!std::isfinite(cpos.x) || !std::isfinite(cpos.y) || !std::isfinite(cpos.z)) continue;
+            cops[copCount].rawSlot = rawSlot;
+            cops[copCount].ref = ref;
+            cops[copCount].pos = cpos;
+            ++copCount;
+        }
+    };
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (pp.flags > 0x10000ULL && pp.mask != 0) {
+            uint32_t fl = 0; if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+            if ((fl & pp.mask) != pp.mask) continue;
+        }
+        uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
+        uint32_t rawSlot = 0;
+        if (!SafeReadT(pedObj + 0x9C, rawSlot) || rawSlot == 0) continue;
+        if ((playerObj != 0 && pedObj == playerObj) ||
+            (secondaryObj != 0 && pedObj == secondaryObj) ||
+            (secondaryRaw != 0 && rawSlot == secondaryRaw) ||
+            (g_fnIsLocalPlayer && g_fnIsLocalPlayer(rawSlot)) ||
+            (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(rawSlot))) {
+            Track* tr = FindTrackBySlot(rawSlot);
+            if (tr) CleanupTrack(*tr, nowMs, "player_companion");
+            continue;
+        }
+        if (!IsOwnTestPursuitSlot(rawSlot) && entity_script_guard::IsMissionOrPermanentPed(pedObj)) {
+            Track* tr = FindTrackBySlot(rawSlot);
+            if (tr) CleanupTrack(*tr, nowMs, "script_entity", false);
+            continue;
+        }
+        Track* tr = FindTrackBySlot(rawSlot);
+        // Fast ECS C4A pre-filter: untracked peds without a wanted component cannot be wanted.
+        if (!tr && g_fnHasC4A && !g_fnHasC4A(rawSlot)) continue;
+        EntityRef ref{};
+        if (!g_fnBuildRef) continue;
+        g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+        if (!ref.Valid() || (playerPed.Valid() && ref == playerPed)) continue;
+        if (tr && tr->ref != ref) { CleanupTrack(*tr, nowMs, "slot_reused"); tr = nullptr; }
+        if (!DoesEntityExist(ref)) { if (tr) CleanupTrack(*tr, nowMs, "entity_gone"); continue; }
+        if (IsPedAPlayer(ref)) { if (tr) CleanupTrack(*tr, nowMs, "became_player"); continue; }
+        if ((secondaryPed.Valid() && ref == secondaryPed) ||
+            (playerPed.Valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerPed, ref)) ||
+            (playerRelGrp != 0u && CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref) == playerRelGrp)) {
+            if (tr) CleanupTrack(*tr, nowMs, "player_companion");
+            continue;
+        }
+        if (IsPedDeadOrDying(ref)) { if (tr) CleanupTrack(*tr, nowMs, "suspect_dead", true); continue; }
+        if (IsPedACopFast(rawSlot, ref)) { if (tr) CleanupTrack(*tr, nowMs, "became_cop"); continue; }
+        if (!CallBoolE(N_IS_PED_HUMAN, ref)) { if (tr) CleanupTrack(*tr, nowMs, "not_human"); continue; }
+        int wl = GetPedWantedLevel(ref);
+        bool inc = IsLawIncidentActive(ref);
+        bool wanted = (wl > 0) || inc;
+        bool owned = ArrestCoord::IsSuspectOwned(rawSlot, now64);
+        if (!wanted) { if (tr) CleanupTrack(*tr, nowMs, "unwanted"); continue; }
+        if (owned) { if (tr) CleanupTrack(*tr, nowMs, "arrest_session"); continue; }
+        if (IsPedCuffed(ref)) { if (tr) CleanupTrack(*tr, nowMs, "cuffed"); continue; }
+        {
+            const bool fatallyInjured = CallBoolE(N_IS_PED_FATALLY_INJURED, ref);
+            if (fatallyInjured) {
+                if (tr) {
+                    tr->lastSeenMs = nowMs;
+                    LogMsg("[PURSUIT] Suspect fatally injured -> counted as death; clearing wanted");
+                    CleanupTrack(*tr, nowMs, "suspect_fatally_injured", true);
+                    continue;
+                }
+                LogMsg("[PURSUIT] Fatally-injured wanted suspect without track -> clearing wanted");
+                if (g_fnClearWanted && pedObj != 0) {
+                    g_fnClearWanted(reinterpret_cast<void*>(pedObj));
+                    LogMsg("[CLEAR] slotraw=0x%X cleared wanted/incident on fatally-injured suspect (no track)", rawSlot);
+                }
+                continue;
+            }
+            const bool knockedOut = CallBoolE(N_WAS_PED_KNOCKED_OUT, ref);
+            const bool stunned = CallBoolEI(N_IS_PED_BEING_STUNNED, ref, 0);
+            const bool ragdoll = CallBoolE(N_IS_PED_RAGDOLL, ref);
+            const bool nonLethalDown = knockedOut || stunned || ragdoll;
+            if (nonLethalDown) {
+                if (tr) {
+                    tr->lastSeenMs = nowMs;
+                    if (!tr->nonLethalDownNoted) {
+                        tr->nonLethalDownNoted = true;
+                        LogMsg("[PURSUIT] Suspect non-lethally downed (slotraw=0x%X ko=%d stun=%d rag=%d wl=%d) -> keeping wanted for ArrestNPC",
+                               rawSlot, knockedOut ? 1 : 0, stunned ? 1 : 0, ragdoll ? 1 : 0, wl);
+                    }
+                }
+                continue;
+            }
+            if (tr && tr->nonLethalDownNoted) {
+                tr->nonLethalDownNoted = false;
+            }
+        }
+        float speed = GetEntitySpeed(ref);
+        bool fleeing = IsPedFleeing(ref) || IsPedRunning(ref) || IsPedSprinting(ref) || speed >= g_cfg.fleeSpeedMin;
+        const bool inVeh = IsPedInAnyVehicle(ref, false);
+        if (!tr) {
+            if (g_cfg.requireFleeing && !fleeing) continue;
+            if (inVeh && g_cfg.escapeTaskEnabled) {
+                const EntityRef veh = GetVehiclePedIsIn(ref, false);
+                const EntityRef drv = veh.Valid() ? GetPedInVehicleSeat(veh, -1) : EntityRef{};
+                const bool eligible = veh.Valid() && drv.Valid() && !IsPedDeadOrDying(drv) && !IsPedAPlayer(drv) &&
+                                      (drv == ref || !IsPedACopFast(0, drv));
+                if (!eligible) {
+                    if ((nowMs - s_lastNoDriverSkipLogMs) >= 5000u) {
+                        s_lastNoDriverSkipLogMs = nowMs;
+                        LogMsg("[PURSUIT] skip starting in-vehicle target without eligible escape driver slotraw=0x%X", rawSlot);
+                    }
+                    continue;
+                }
+            }
+            tr = FindFreeTrack();
+            if (!tr) continue;
+            *tr = Track{};
+            tr->active = true; tr->rawSlot = rawSlot; tr->pedObj = pedObj; tr->ref = ref;
+            tr->startMs = nowMs; tr->lastSeenMs = nowMs;
+            int initTier = (wl > g_cfg.minStars) ? wl : g_cfg.minStars;
+            if (initTier > 5) initTier = 5;
+            tr->lastTier = initTier;
+            tr->chaseSinceLastStarMs = 0;
+            tr->lastChaseTickMs = nowMs;
+            tr->lastDispatchMs = nowMs;
+            tr->nextDispatchIntervalMs = RollNextDispatchIntervalMs();
+            LogMsg("[PURSUIT] START slotraw=0x%X ref=0x%llX wanted=%d incident=%d speed=%.2f fleeing=%d inVeh=%d minStars=%d initTier=%d nextStepSec=%d",
+                   rawSlot, static_cast<unsigned long long>(ref.lo), wl, inc ? 1 : 0, speed, fleeing ? 1 : 0, inVeh ? 1 : 0, g_cfg.minStars, initTier, GetStarStepIntervalSec(initTier));
+            if (wl < g_cfg.minStars) RaiseSuspectStars(*tr, g_cfg.minStars, nowMs, "initial_min_star");
+            if (g_cfg.dispatchInitial) DispatchToSuspect(*tr, nowMs, "initial");
+            if (inVeh) { ensureCops(); MaintainVehicleEscape(*tr, ref, nowMs, cops, copCount); }
+            continue;
+        }
+        tr->pedObj = pedObj; tr->ref = ref; tr->lastSeenMs = nowMs;
+        DWORD elapsed = nowMs - tr->startMs;
+        bool vehicleEscape = false;
+        if (inVeh) { ensureCops(); vehicleEscape = MaintainVehicleEscape(*tr, ref, nowMs, cops, copCount); }
+        if (inVeh && g_cfg.escapeTaskEnabled && !vehicleEscape) {
+            LogMsg("[PURSUIT] In-vehicle target has no eligible escape driver (player/cop/dead/missing) -> ending track");
+            CleanupTrack(*tr, nowMs, "in_vehicle_no_escape_driver");
+            continue;
+        }
+        if (vehicleEscape) {
+            tr->notFleeingSinceMs = 0;
+            tr->notFleeingNoted = false;
+        } else if (fleeing) {
+            tr->notFleeingSinceMs = 0;
+            tr->notFleeingNoted = false;
+        } else {
+            if (tr->notFleeingSinceMs == 0) tr->notFleeingSinceMs = nowMs;
+            if ((nowMs - tr->notFleeingSinceMs) >= 5000u && !tr->notFleeingNoted) {
+                tr->notFleeingNoted = true;
+                LogMsg("[PURSUIT] Target not fleeing for 5s (speed=%.2f wanted=%d) -> keeping track for continuous dispatch only (no star escalation)", speed, wl);
+            }
+        }
+        const bool chasing = fleeing || vehicleEscape;
+        if (chasing) {
+            // If native crimes raised the suspect's stars organically, adopt the higher level and reset step timer
+            if (wl > tr->lastTier) {
+                tr->lastTier = (wl > 5) ? 5 : wl;
+                tr->chaseSinceLastStarMs = 0;
+                tr->raiseAttemptsForTier = 0;
+            }
+            if (tr->lastChaseTickMs != 0) {
+                DWORD dt = nowMs - tr->lastChaseTickMs;
+                if (dt > 2000u) dt = 2000u; // Ignore pause menu / mission-guard gaps
+                tr->chaseSinceLastStarMs += dt;
+            }
+            tr->lastChaseTickMs = nowMs;
+
+            const int curStepSec = GetStarStepIntervalSec(tr->lastTier);
+            const DWORD stepMs = static_cast<DWORD>(curStepSec) * 1000u;
+            if (stepMs > 0 && tr->lastTier < 5 && tr->chaseSinceLastStarMs >= stepMs) {
+                int nextStar = tr->lastTier + 1;
+                if (nextStar > 5) nextStar = 5;
+                tr->lastTier = nextStar;
+                tr->chaseSinceLastStarMs = 0;
+                tr->raiseAttemptsForTier = 0;
+                if (g_cfg.debugLog && g_logFile) {
+                    LogMsg("[PURSUIT] STEP_STAR slotraw=0x%X elapsed=%lums target=%d wanted=%d score=%d stepSec=%d",
+                           rawSlot, static_cast<unsigned long>(elapsed), nextStar, wl, GetPedWantedScore(ref), curStepSec);
+                }
+                if (wl < nextStar) RaiseSuspectStars(*tr, nextStar, nowMs, "step_interval");
+                if (g_cfg.dispatchOnTier) DispatchToSuspect(*tr, nowMs, "step_interval");
+            } else if (wl < tr->lastTier && tr->raiseAttemptsForTier < 3 && (nowMs - tr->lastRaiseAttemptMs) >= 5000u) {
+                RaiseSuspectStars(*tr, tr->lastTier, nowMs, "retry_star");
+            }
+        } else {
+            tr->lastChaseTickMs = 0;
+        }
+        if (g_cfg.manualDispatchEnabled) {
+            if (tr->nextDispatchIntervalMs == 0) tr->nextDispatchIntervalMs = RollNextDispatchIntervalMs();
+            if ((nowMs - tr->lastDispatchMs) >= tr->nextDispatchIntervalMs) {
+                DispatchToSuspect(*tr, nowMs, "refresh");
+            }
+        }
+    }
+    for (int i = 0; i < MAX_TRACKS; ++i) {
+        Track& t = g_tracks[i]; if (!t.active) continue;
+        if ((nowMs - t.lastSeenMs) > 3000u) CleanupTrack(t, nowMs, "lost_3s_not_in_scan");
+    }
+    for (int i = 0; i < MAX_TRACKS; ++i) {
+        VehEscapeSlot& vs = g_vehEscapes[i];
+        if (vs.active && (nowMs - vs.lastSeenMs) > 5000u) vs = VehEscapeSlot{};
+    }
+}
+
+static void SpawnPursuitTestVehicle(DWORD nowMs) {
+    if (!vh::spawnVehicle || !vh::spawnPed) {
+        LogMsg("[TEST-PURSUIT] Unavailable (spawnVehicle=%d spawnPed=%d)",
+               vh::spawnVehicle ? 1 : 0, vh::spawnPed ? 1 : 0);
+        return;
+    }
+    EntityRef playerRef = CallEntity0(N_PLAYER_PED_ID);
+    if (!playerRef.Valid() || !DoesEntityExist(playerRef)) {
+        LogMsg("[TEST-PURSUIT] Player entity unavailable");
+        return;
+    }
+    Vec3 playerPos = Native_GetEntityCoords(playerRef);
+    Vec3 fwd = Native_GetEntityForwardVector(playerRef);
+    float fLen = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y);
+    if (fLen < 0.01f) {
+        fwd = Vec3{0.0f, 1.0f, 0.0f};
+    } else {
+        fwd.x /= fLen;
+        fwd.y /= fLen;
+        fwd.z = 0.0f;
+    }
+    float playerHeading = Native_GetEntityHeading(playerRef);
+    Vec3 desiredPos{
+        playerPos.x + fwd.x * g_cfg.testSpawnDistance,
+        playerPos.y + fwd.y * g_cfg.testSpawnDistance,
+        playerPos.z
+    };
+
+    Vec3 spawnPos = desiredPos;
+    float spawnHeading = playerHeading;
+    bool snappedRoad = false;
+    if (g_cfg.testSpawnSnapRoad) {
+        Vec3 roadPos{};
+        float roadHeading = 0.0f;
+        if (Native_GetClosestVehicleNodeWithHeading(desiredPos, roadPos, roadHeading, 1) &&
+            std::isfinite(roadPos.x) && std::isfinite(roadPos.y) && std::isfinite(roadPos.z)) {
+            float dxDes = roadPos.x - desiredPos.x;
+            float dyDes = roadPos.y - desiredPos.y;
+            float distDes = std::sqrt(dxDes * dxDes + dyDes * dyDes);
+            float dxPl = roadPos.x - playerPos.x;
+            float dyPl = roadPos.y - playerPos.y;
+            float distPl = std::sqrt(dxPl * dxPl + dyPl * dyPl);
+            float dotFwd = dxPl * fwd.x + dyPl * fwd.y;
+            if (distDes <= 25.0f && distPl >= 6.0f && dotFwd > 0.0f) {
+                spawnPos = roadPos;
+                float hRad = roadHeading * (3.14159265f / 180.0f);
+                float hFx = -std::sin(hRad);
+                float hFy = std::cos(hRad);
+                if ((hFx * fwd.x + hFy * fwd.y) < -0.3f) {
+                    roadHeading = std::fmod(roadHeading + 180.0f, 360.0f);
+                    if (roadHeading < 0.0f) roadHeading += 360.0f;
+                }
+                spawnHeading = roadHeading;
+                snappedRoad = true;
+            }
+        }
+    }
+    spawnPos.z += 0.5f;
+
+    // Single ped-pool scan to randomly pick a live ambient civilian ped model (never Jason/Lucia/allies),
+    // a live distant car model, and nearby cops.
+    const EntityRef secondaryRef = CallEntity0(N_SECONDARY_PLAYER_PED);
+    const uint64_t playerModel = CallU64E(N_GET_ENTITY_MODEL, playerRef);
+    const uint64_t secondaryModel = (secondaryRef.Valid() && DoesEntityExist(secondaryRef))
+                                        ? CallU64E(N_GET_ENTITY_MODEL, secondaryRef)
+                                        : 0ULL;
+    const uint32_t playerRelGrp = CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, playerRef);
+
+    uint64_t civPedModels[64] = {};
+    int civPedCount = 0;
+    uint64_t liveCarModels[16] = {};
+    int liveCarCount = 0;
+    CopSnap cops[MAX_COP_SNAPS];
+    int copCount = 0;
+    PoolMeta pp{};
+    if (ReadPoolMeta(RVA_PED_POOL, pp) && g_fnBuildRef) {
+        uint32_t limit = pp.count < 1024u ? pp.count : 1024u;
+        for (uint32_t i = 0; i < limit; ++i) {
+            if (pp.flags > 0x10000ULL && pp.mask != 0) {
+                uint32_t fl = 0;
+                if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+                if ((fl & pp.mask) != pp.mask) continue;
+            }
+            uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
+            uint32_t rawSlot = 0;
+            if (!SafeReadT(pedObj + 0x9C, rawSlot) || rawSlot == 0) continue;
+            if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(rawSlot)) continue;
+            if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(rawSlot)) continue;
+            EntityRef ref{};
+            g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+            if (!ref.Valid() || ref == playerRef || (secondaryRef.Valid() && ref == secondaryRef) || !DoesEntityExist(ref)) continue;
+            if (IsPedAPlayer(ref) || IsPedDeadOrDying(ref)) continue;
+            if (IsPedACopFast(rawSlot, ref)) {
+                if (copCount < MAX_COP_SNAPS) {
+                    Vec3 cpos = Native_GetEntityCoords(ref);
+                    if (std::isfinite(cpos.x) && std::isfinite(cpos.y) && std::isfinite(cpos.z)) {
+                        cops[copCount].rawSlot = rawSlot;
+                        cops[copCount].ref = ref;
+                        cops[copCount].pos = cpos;
+                        ++copCount;
+                    }
+                }
+                continue;
+            }
+            if (!CallBoolE(N_IS_PED_HUMAN, ref)) continue;
+            if (playerRelGrp != 0u) {
+                const uint32_t relGrp = CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref);
+                if (relGrp == playerRelGrp) continue;
+            }
+            const uint64_t pm = CallU64E(N_GET_ENTITY_MODEL, ref);
+            if (pm != 0ULL && pm != playerModel && (secondaryModel == 0ULL || pm != secondaryModel)) {
+                bool dup = false;
+                for (int k = 0; k < civPedCount; ++k) {
+                    if (civPedModels[k] == pm) { dup = true; break; }
+                }
+                if (!dup && civPedCount < 64) {
+                    civPedModels[civPedCount++] = pm;
+                }
+            }
+            if (liveCarCount < 16 && IsPedInAnyVehicle(ref, false)) {
+                EntityRef v = GetVehiclePedIsIn(ref, false);
+                if (v.Valid()) {
+                    Vec3 vpos = Native_GetEntityCoords(v);
+                    float dvx = vpos.x - spawnPos.x;
+                    float dvy = vpos.y - spawnPos.y;
+                    if ((dvx * dvx + dvy * dvy) > (16.0f * 16.0f)) {
+                        uint64_t vm = CallU64E(N_GET_ENTITY_MODEL, v);
+                        if (vm != 0ULL && Native_IsThisModelACar(vm)) {
+                            bool dup = false;
+                            for (int k = 0; k < liveCarCount; ++k) {
+                                if (liveCarModels[k] == vm) { dup = true; break; }
+                            }
+                            if (!dup) liveCarModels[liveCarCount++] = vm;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    static uint32_t s_testSpawnSeq = 0u;
+    ++s_testSpawnSeq;
+    const uint32_t rngSeed = static_cast<uint32_t>(nowMs) ^ (s_testSpawnSeq * 2654435761u) ^ (static_cast<uint32_t>(GetTickCount()) << 7);
+    uint64_t pedModel = (civPedCount > 0) ? civPedModels[rngSeed % static_cast<uint32_t>(civPedCount)] : 0ULL;
+    uint64_t liveCarModel = (liveCarCount > 0) ? liveCarModels[(rngSeed >> 3) % static_cast<uint32_t>(liveCarCount)] : 0ULL;
+    if (pedModel == 0ULL) {
+        RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
+        LogMsg("[TEST-PURSUIT] No ambient civilian ped model available nearby (civCount=0, excluding player/secondary)");
+        ShowTestNotice(g_lang.IsChinese() ? "追逐测试：附近无可用平民模型" : "Pursuit Test: no civilian model nearby");
+        return;
+    }
+
+    // Verified GTA VI 1.0.2.1 civilian car models (fallback if no distant live traffic car was found).
+    static constexpr uint64_t kFallbackCarModels[] = {
+        0xBF0A70C52349C98FULL, // stanierg2
+        0x071F190F26C024CCULL, // moocher
+        0x81C17FD1616D25F4ULL, // akane
+        0x17E47FD641C94862ULL, // sultan
+        0x334A71C4C0F2E29EULL, // primo
+        0x72373068D9E0599EULL, // stanier
+    };
+    uint64_t candidates[7] = {};
+    int candCount = 0;
+    if (liveCarModel != 0ULL) candidates[candCount++] = liveCarModel;
+    for (uint64_t m : kFallbackCarModels) {
+        if (m != liveCarModel) candidates[candCount++] = m;
+    }
+
+    alignas(16) float vehPos4[4] = { spawnPos.x, spawnPos.y, spawnPos.z, 0.0f };
+    EntityRef vehRef{};
+    uint64_t vehModel = 0ULL;
+    for (int i = 0; i < candCount; ++i) {
+        EntityRef tryRef{};
+        int vRet = vh::spawnVehicle(candidates[i], vehPos4, spawnHeading, &tryRef);
+        if (vRet && tryRef.Valid() && DoesEntityExist(tryRef)) {
+            vehRef = tryRef;
+            vehModel = candidates[i];
+            break;
+        }
+    }
+    if (!vehRef.Valid()) {
+        RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
+        LogMsg("[TEST-PURSUIT] Failed to spawn vehicle (tried %d models, pos=(%.1f,%.1f,%.1f))",
+               candCount, spawnPos.x, spawnPos.y, spawnPos.z);
+        ShowTestNotice(g_lang.IsChinese() ? "追逐测试：车辆生成失败" : "Pursuit Test: vehicle spawn failed");
+        return;
+    }
+
+    Native_SetVehicleOnGroundProperly(vehRef);
+    Native_SetEntityVisible(vehRef, true);
+    Native_SetEntityAlpha(vehRef, 255, false);
+    Native_SetVehicleEngineOn(vehRef, true, true, false);
+
+    Vec3 vehCurPos = Native_GetEntityCoords(vehRef);
+    if (!std::isfinite(vehCurPos.x) || !std::isfinite(vehCurPos.y) || !std::isfinite(vehCurPos.z)) {
+        vehCurPos = spawnPos;
+    }
+    alignas(16) float pedPos4[4] = { vehCurPos.x + 2.0f, vehCurPos.y, vehCurPos.z + 0.3f, 0.0f };
+    EntityRef susRef{};
+    int pRet = vh::spawnPed(pedModel, pedPos4, spawnHeading, &susRef);
+    if (!pRet || !susRef.Valid() || !DoesEntityExist(susRef)) {
+        RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
+        LogMsg("[TEST-PURSUIT] Failed to spawn suspect ped (pRet=%d pedModel=0x%llX veh=0x%llX)",
+               pRet, static_cast<unsigned long long>(pedModel), static_cast<unsigned long long>(vehRef.lo));
+        ShowTestNotice(g_lang.IsChinese() ? "追逐测试：嫌疑人生成失败" : "Pursuit Test: suspect spawn failed");
+        return;
+    }
+    Native_SetEntityVisible(susRef, true);
+    Native_SetEntityAlpha(susRef, 255, false);
+    Native_SetPedIntoVehicle(susRef, vehRef, -1);
+
+    for (int w = 0; w < 6 && !g_stopRequested.load(std::memory_order_relaxed); ++w) {
+        vh::scriptWait(50);
+    }
+    if (!IsPedInAnyVehicle(susRef, false)) {
+        Native_SetPedIntoVehicle(susRef, vehRef, -1);
+        for (int w = 0; w < 3 && !g_stopRequested.load(std::memory_order_relaxed); ++w) {
+            vh::scriptWait(50);
+        }
+    }
+    Native_SetVehicleEngineOn(vehRef, true, true, false);
+
+    EntityRef susCopy = susRef;
+    uintptr_t susObj = g_fnResolve ? g_fnResolve(&susCopy) : 0;
+    uint32_t rawSlot = 0;
+    if (susObj > 0x10000ULL) {
+        SafeReadT(susObj + 0x9C, rawSlot);
+        RecordOwnTestPursuitSlot(rawSlot);
+    }
+
+    Vec3 curPos = Native_GetEntityCoords(susRef);
+    if (!std::isfinite(curPos.x) || !std::isfinite(curPos.y) || !std::isfinite(curPos.z)) {
+        curPos = vehCurPos;
+    }
+
+    bool reportOk = false;
+    int delta = 0;
+    int32_t incId = -1;
+    int32_t dispRet = -1;
+    const char* method = g_cfg.testSpawnUseNativeReportCrime ? "native_report_crime" : "legacy_ccrime";
+    {
+        // Pre-arm 2D police dispatch scanner before CCrimeReport (callVCPD manual override has highest priority).
+        int32_t prevMode = 0;
+        uint8_t scannerEnabled = 0;
+        if (g_scanner.Arm(GetTickCount64(), 6000ULL, &prevMode, &scannerEnabled)) {
+            LogMsg("[SCANNER] 2D police dispatch ENABLED (mode %d -> 2, scannerEnabled=%u, hold=6000ms, reason=pre_test_spawn_report)",
+                   prevMode, static_cast<unsigned>(scannerEnabled));
+        }
+    }
+    SetCanLawArrest(susRef, true);
+    if (g_cfg.testSpawnUseNativeReportCrime) {
+        Native_ReportCrime(susRef, curPos, HASH_CRIME_UNARMED_ASSAULT, g_cfg.attachDescription);
+        Native_SyncWantedCombatInfo(susRef, false, &incId);
+        dispRet = Native_CreateLawDispatchForCoordsWithCombat(susRef, curPos, HASH_LAW_COMBAT_NONLETHAL);
+        reportOk = true;
+    } else if (susObj > 0x10000ULL && rawSlot != 0 && EnsureNpcLawComponents(susObj, rawSlot)) {
+        void* c4a = g_fnGetC4A ? g_fnGetC4A(rawSlot) : nullptr;
+        if (c4a) {
+            auto api = MakeReportApi();
+            reportOk = npc_wanted_report::SubmitBlueCircleReportWithNpcDesc(
+                api, reinterpret_cast<void*>(susObj), c4a, g_cfg.testSpawnStars, g_cfg.attachDescription, &delta);
+        }
+    }
+
+    vh::scriptWait(100);
+
+    // Launch smooth non-waypoint CTaskVehicleFlee immediately.
+    SetDriverAggressiveness(susRef, ESCAPE_DRIVER_AGGRESSIVENESS);
+    SetDriverAbility(susRef, 1.0f);
+    SetPedCombatAttribute(susRef, COMBAT_ATTR_FLEE_WHILST_IN_VEHICLE, true);
+    const float wantSpeed = (g_cfg.escapeSpeed > 0.0f) ? g_cfg.escapeSpeed : DEFAULT_ESCAPE_SPEED_MPS;
+    float nearCopDist = -1.0f;
+    const CopSnap* nearCop = FindNearestCop(cops, copCount, curPos, 250.0f * 250.0f, nearCopDist);
+    const EntityRef fleeTarget = (nearCop && nearCop->ref.Valid()) ? nearCop->ref : playerRef;
+    TaskVehicleFleePedTarget(susRef, vehRef, fleeTarget, wantSpeed, DRIVING_STYLE_ESCAPE_SMOOTH);
+    const char* fleeMode = (nearCop && nearCop->ref.Valid()) ? "smooth_flee_cop" : "smooth_flee_player";
+    Native_SetVehicleForwardSpeed(vehRef, 6.0f);
+
+    const DWORD tNow = GetTickCount();
+    if (rawSlot != 0) {
+        Track* tr = FindTrackBySlot(rawSlot);
+        if (!tr) tr = FindFreeTrack();
+        if (tr) {
+            *tr = Track{};
+            tr->active = true;
+            tr->rawSlot = rawSlot;
+            tr->pedObj = susObj;
+            tr->ref = susRef;
+            tr->startMs = tNow;
+            tr->lastSeenMs = tNow;
+            int spawnWl = GetPedWantedLevel(susRef);
+            int initTier = (spawnWl > g_cfg.minStars) ? spawnWl : g_cfg.minStars;
+            if (initTier > 5) initTier = 5;
+            tr->lastTier = initTier;
+            tr->chaseSinceLastStarMs = 0;
+            tr->lastChaseTickMs = tNow;
+            tr->lastDispatchMs = tNow;
+            tr->nextDispatchIntervalMs = RollNextDispatchIntervalMs();
+            tr->dispatchCount = (dispRet >= 0) ? 1 : 0;
+        }
+    }
+    VehEscapeSlot* vs = FindOrCreateVehEscape(vehRef, tNow);
+    if (vs) {
+        vs->driver = susRef;
+        vs->targetCopSlot = (nearCop && nearCop->ref.Valid()) ? nearCop->rawSlot : 0;
+        vs->lastSeenMs = tNow;
+        vs->lastTickMs = tNow;
+        vs->lastIssueMs = tNow;
+        vs->slowSinceMs = 0;
+        vs->issueCount = 1;
+    }
+
+    if (g_cfg.debugLog && g_logFile) {
+        int wl = GetPedWantedLevel(susRef);
+        bool inc = IsLawIncidentActive(susRef);
+        bool inVeh = IsPedInAnyVehicle(susRef, false);
+        int missionAfter = GetActiveVehicleMissionType(vehRef);
+        LogMsg("[TEST-PURSUIT] spawned veh=0x%llX(model=0x%llX road=%d h=%.1f) sus=0x%llX(slot=0x%X model=0x%llX inVeh=%d) method=%s reqStars=%d reportOk=%d delta=%d wl=%d inc=%d incId=%d dispRet=%d flee=%s wantSpeed=%.1f copDist=%.1f mission=%d pos=(%.1f,%.1f,%.1f) triggerAt=%lu",
+               static_cast<unsigned long long>(vehRef.lo), static_cast<unsigned long long>(vehModel), snappedRoad ? 1 : 0, spawnHeading,
+               static_cast<unsigned long long>(susRef.lo), rawSlot, static_cast<unsigned long long>(pedModel), inVeh ? 1 : 0,
+               method, g_cfg.testSpawnStars, reportOk ? 1 : 0, delta, wl, inc ? 1 : 0, incId, dispRet, fleeMode, wantSpeed, nearCopDist, missionAfter,
+               curPos.x, curPos.y, curPos.z, static_cast<unsigned long>(nowMs));
+    }
+    RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
+    ShowTestNotice(g_lang.IsChinese() ? "追逐测试：已生成通缉逃逸车辆" : "Pursuit Test: spawned wanted fleeing vehicle");
+}
+
+static bool IsReadableMem(uintptr_t addr, size_t size) {
+    return fast_mem::IsReadable(addr, size);
+}
+
+static bool IsWritableMem(uintptr_t addr, size_t size) {
+    return fast_mem::IsWritable(addr, size);
+}
+
+static constexpr uint32_t HASH_ORDER_PATROL_CAR = 0x5CBF9CB7u;
+
+// Dynamically raise svc=1[0] (patrol car) desired quota for tracked NPC pursuits at stage >= 2.
+static void ApplyPatrolQuotaBoost() {
+    if (!g_cfg.patrolQuotaBoostEnabled || !g_gameBase) return;
+    bool anyActive = false;
+    for (int t = 0; t < MAX_TRACKS; ++t) {
+        if (g_tracks[t].active) { anyActive = true; break; }
+    }
+    if (!anyActive) return;
+    uintptr_t poolPtrAddr = g_gameBase + RVA_LAW_INCIDENT_POOL;
+    if (!IsReadableMem(poolPtrAddr, sizeof(uintptr_t))) return;
+    uintptr_t pool = *reinterpret_cast<const uintptr_t*>(poolPtrAddr);
+    if (!IsReadableMem(pool, 0x38)) return;
+    uintptr_t dataBase = *reinterpret_cast<const uintptr_t*>(pool + 0x00);
+    uint32_t stride    = *reinterpret_cast<const uint32_t*>(pool + 0x08);
+    uint32_t maxCount  = *reinterpret_cast<const uint32_t*>(pool + 0x0C);
+    uintptr_t flagsArr = *reinterpret_cast<const uintptr_t*>(pool + 0x28);
+    uint32_t mask      = *reinterpret_cast<const uint32_t*>(pool + 0x30);
+    if (!dataBase || !flagsArr || stride < 0x2D00 || stride > 0x20000 || maxCount == 0 || maxCount > 256) return;
+    if (!IsReadableMem(flagsArr, static_cast<size_t>(maxCount) * 4)) return;
+
+    for (uint32_t i = 0; i < maxCount; ++i) {
+        uint32_t fl = reinterpret_cast<const uint32_t*>(flagsArr)[i];
+        if ((fl & mask) != mask) continue;
+        uintptr_t inc = dataBase + static_cast<uintptr_t>(i) * stride;
+        if (!IsReadableMem(inc, 0x2C30)) continue;
+
+        uint8_t activeState = *reinterpret_cast<const uint8_t*>(inc + 0x2B58);
+        if (activeState != 1) continue;
+        uint32_t susHandle = *reinterpret_cast<const uint32_t*>(inc + 0x2A78);
+        if (susHandle == 0) continue;
+        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(susHandle)) continue;
+
+        int stars = 0;
+        for (int t = 0; t < MAX_TRACKS; ++t) {
+            if (g_tracks[t].active && g_tracks[t].rawSlot == susHandle) {
+                stars = GetPedWantedLevel(g_tracks[t].ref);
+                break;
+            }
+        }
+        if (stars < 1 || stars > 5) continue;
+        int targetDes = g_cfg.patrolQuotaStars[stars - 1];
+        if (targetDes <= 0) continue;
+        if (targetDes > 12) targetDes = 12;
+
+        uintptr_t orderMgr = *reinterpret_cast<const uintptr_t*>(inc + 0x2AB8);
+        if (!orderMgr || !IsReadableMem(orderMgr, 0x110)) continue;
+        int32_t stageIdx = *reinterpret_cast<const int32_t*>(orderMgr + 0x104);
+        if (stageIdx < 2) continue;
+
+        // svc=1 (automobile police patrol dispatch)
+        uintptr_t arrPtr = *reinterpret_cast<const uintptr_t*>(orderMgr + 0x10 + 1 * 0x10);
+        uint16_t arrCnt  = *reinterpret_cast<const uint16_t*>(orderMgr + 0x18 + 1 * 0x10);
+        if (!arrPtr || arrCnt == 0 || arrCnt > 32) continue;
+        if (!IsWritableMem(arrPtr, static_cast<size_t>(arrCnt) * 0x50)) continue;
+
+        int targetIdx = -1;
+        for (uint16_t j = 0; j < arrCnt; ++j) {
+            uintptr_t ord = arrPtr + static_cast<uintptr_t>(j) * 0x50;
+            uint32_t hash = *reinterpret_cast<const uint32_t*>(ord + 0x28);
+            uint8_t en    = *reinterpret_cast<const uint8_t*>(ord + 0x44);
+            if (en != 0 && hash == HASH_ORDER_PATROL_CAR) {
+                targetIdx = static_cast<int>(j);
+                break;
+            }
+        }
+        if (targetIdx < 0) {
+            uint8_t en0 = *reinterpret_cast<const uint8_t*>(arrPtr + 0x44);
+            if (en0 != 0) targetIdx = 0;
+        }
+        if (targetIdx < 0) continue;
+
+        uintptr_t ord = arrPtr + static_cast<uintptr_t>(targetIdx) * 0x50;
+        uint8_t curDes = *reinterpret_cast<const uint8_t*>(ord + 0x35);
+        if (curDes < static_cast<uint8_t>(targetDes)) {
+            *reinterpret_cast<uint8_t*>(ord + 0x35) = static_cast<uint8_t>(targetDes);
+            uint32_t hash = *reinterpret_cast<const uint32_t*>(ord + 0x28);
+            uint8_t act   = *reinterpret_cast<const uint8_t*>(ord + 0x36);
+            uint8_t p39   = *reinterpret_cast<const uint8_t*>(ord + 0x39);
+            uint8_t p3a   = *reinterpret_cast<const uint8_t*>(ord + 0x3A);
+            uint8_t recr  = *reinterpret_cast<const uint8_t*>(ord + 0x41);
+            LogMsg("[QUOTA] inc=%u sus=0x%X stars=%d stage=%d svc=1[%d] hash=0x%08X des %u->%d (act=%u pend=%u+%u recr=%u)",
+                   i, susHandle, stars, stageIdx, targetIdx, hash, curDes, targetDes, act, p39, p3a, recr);
+        }
+    }
+}
+
+// Optional read-only 2s diagnostic logger (diag_order_log=1).
+static void DumpDispatchOrderDiag() {
+    if (!g_cfg.debugLog || !g_logFile || !g_gameBase) return;
+    uintptr_t poolPtrAddr = g_gameBase + RVA_LAW_INCIDENT_POOL;
+    if (!IsReadableMem(poolPtrAddr, sizeof(uintptr_t))) return;
+    uintptr_t pool = *reinterpret_cast<const uintptr_t*>(poolPtrAddr);
+    if (!IsReadableMem(pool, 0x38)) return;
+    uintptr_t dataBase = *reinterpret_cast<const uintptr_t*>(pool + 0x00);
+    uint32_t stride    = *reinterpret_cast<const uint32_t*>(pool + 0x08);
+    uint32_t maxCount  = *reinterpret_cast<const uint32_t*>(pool + 0x0C);
+    uintptr_t flagsArr = *reinterpret_cast<const uintptr_t*>(pool + 0x28);
+    uint32_t mask      = *reinterpret_cast<const uint32_t*>(pool + 0x30);
+    if (!dataBase || !flagsArr || stride < 0x2D00 || stride > 0x20000 || maxCount == 0 || maxCount > 256) return;
+    if (!IsReadableMem(flagsArr, static_cast<size_t>(maxCount) * 4)) return;
+
+    int foundInc = 0;
+    for (uint32_t i = 0; i < maxCount; ++i) {
+        uint32_t fl = reinterpret_cast<const uint32_t*>(flagsArr)[i];
+        if ((fl & mask) != mask) continue;
+        uintptr_t inc = dataBase + static_cast<uintptr_t>(i) * stride;
+        if (!IsReadableMem(inc, 0x2C30)) continue;
+
+        uint8_t activeState = *reinterpret_cast<const uint8_t*>(inc + 0x2B58);
+        uint32_t susHandle  = *reinterpret_cast<const uint32_t*>(inc + 0x2A78);
+        uintptr_t orderMgr  = *reinterpret_cast<const uintptr_t*>(inc + 0x2AB8);
+        uint8_t incFlags    = *reinterpret_cast<const uint8_t*>(inc + 0x2C21);
+
+        const char* kind = "NPC";
+        int stars = -1;
+        if (susHandle != 0 && g_fnIsLocalPlayer) {
+            if (g_fnIsLocalPlayer(susHandle)) kind = "PLAYER";
+        }
+        for (int t = 0; t < MAX_TRACKS; ++t) {
+            if (g_tracks[t].active && g_tracks[t].rawSlot == susHandle) {
+                stars = GetPedWantedLevel(g_tracks[t].ref);
+                kind = "TRACKED_NPC";
+                break;
+            }
+        }
+        if (std::strcmp(kind, "PLAYER") == 0) {
+            EntityRef pRef = CallEntity0(N_PLAYER_PED_ID);
+            if (pRef.Valid()) stars = GetPedWantedLevel(pRef);
+        }
+
+        int32_t stageIdx = -99;
+        uint32_t incH = 0;
+        bool mgrOk = (orderMgr != 0 && IsReadableMem(orderMgr, 0x110));
+        if (mgrOk) {
+            incH = *reinterpret_cast<const uint32_t*>(orderMgr + 0xF0);
+            stageIdx = *reinterpret_cast<const int32_t*>(orderMgr + 0x104);
+        }
+        ++foundInc;
+        LogMsg("[DIAG-INC] slot=%u act=%u flags=0x%02X sus=0x%X(%s stars=%d) stage=%d incH=0x%X mgr=0x%llX",
+               i, activeState, incFlags, susHandle, kind, stars, stageIdx, incH,
+               static_cast<unsigned long long>(orderMgr));
+
+        if (!mgrOk) continue;
+        for (int svc = 0; svc < 14; ++svc) {
+            uintptr_t arrPtr = *reinterpret_cast<const uintptr_t*>(orderMgr + 0x10 + svc * 0x10);
+            uint16_t arrCnt  = *reinterpret_cast<const uint16_t*>(orderMgr + 0x18 + svc * 0x10);
+            if (!arrPtr || arrCnt == 0 || arrCnt > 32) continue;
+            if (!IsReadableMem(arrPtr, static_cast<size_t>(arrCnt) * 0x50)) continue;
+            for (uint16_t j = 0; j < arrCnt; ++j) {
+                uintptr_t ord = arrPtr + static_cast<uintptr_t>(j) * 0x50;
+                uint32_t hash = *reinterpret_cast<const uint32_t*>(ord + 0x28);
+                float timer   = *reinterpret_cast<const float*>(ord + 0x2C);
+                uint8_t fail  = *reinterpret_cast<const uint8_t*>(ord + 0x34);
+                uint8_t des   = *reinterpret_cast<const uint8_t*>(ord + 0x35);
+                uint8_t act   = *reinterpret_cast<const uint8_t*>(ord + 0x36);
+                uint8_t p39   = *reinterpret_cast<const uint8_t*>(ord + 0x39);
+                uint8_t p3a   = *reinterpret_cast<const uint8_t*>(ord + 0x3A);
+                uint8_t recr  = *reinterpret_cast<const uint8_t*>(ord + 0x41);
+                uint8_t en    = *reinterpret_cast<const uint8_t*>(ord + 0x44);
+                uint8_t bo    = *reinterpret_cast<const uint8_t*>(ord + 0x45);
+                if (!en && !des && !act && !p39 && !p3a && !recr) continue;
+                int def = static_cast<int>(des) - (static_cast<int>(act) + static_cast<int>(p39) + static_cast<int>(p3a) + static_cast<int>(recr));
+                LogMsg("[DIAG-ORD] inc=%u svc=%d[%u] hash=0x%08X en=%u des=%u act=%u pend=%u+%u recr=%u def=%d tmr=%.1f fail=%u bo=%u",
+                       i, svc, static_cast<unsigned>(j), hash, en, des, act, p39, p3a, recr, def, timer, fail, bo);
+            }
+        }
+    }
+
+    if (foundInc > 0) {
+        char svcBuf[256] = {};
+        int pos = 0;
+        uintptr_t svcTable = g_gameBase + RVA_DISPATCH_SERVICES;
+        if (IsReadableMem(svcTable, 14 * sizeof(uintptr_t))) {
+            for (int svc = 0; svc < 14; ++svc) {
+                uintptr_t svcPtr = *reinterpret_cast<const uintptr_t*>(svcTable + svc * sizeof(uintptr_t));
+                if (!svcPtr || !IsReadableMem(svcPtr, 0xBC)) continue;
+                int32_t cnt = *reinterpret_cast<const int32_t*>(svcPtr + 0xB4);
+                if (cnt != 0 && pos < static_cast<int>(sizeof(svcBuf)) - 20) {
+                    pos += std::snprintf(svcBuf + pos, sizeof(svcBuf) - pos, "s%d=%d ", svc, cnt);
+                }
+            }
+        }
+        LogMsg("[DIAG-SVC] activeInc=%d svcIncCounts: %s", foundInc, svcBuf[0] ? svcBuf : "(all 0)");
+    }
+}
+
+// Optional read-only 2s diagnostic logger (diag_recruit_log=1).
+static void DumpRecruitDiag() {
+    if (!g_cfg.debugLog || !g_logFile || !g_gameBase || !g_fnBuildRef) return;
+    using FnCanRecruitPed  = bool  (*)(void*, void*);
+    using FnCanRecruit0F20 = bool  (*)(void*, void*);
+    using FnCanRecruit1040 = bool  (*)(void*);
+    using FnRecruitDistOk  = bool  (*)(void*, void*, void*);
+    using FnGetOrderCritA  = void* (*)(void*);
+    using FnEvalCriteria   = bool  (*)(void*, void*);
+    using FnSetFilterEnt   = void  (*)(void*, int, void*);
+
+    auto fnGetLawOrder    = g_fnGetLawOrder;
+    auto fnGetCOrder      = g_fnGetCOrder;
+    auto fnCanRecruitPed  = reinterpret_cast<FnCanRecruitPed>(g_gameBase + RVA_CAN_RECRUIT_PED);
+    auto fnCanRecruit0F20 = reinterpret_cast<FnCanRecruit0F20>(g_gameBase + RVA_CAN_RECRUIT_0F20);
+    auto fnCanRecruit1040 = reinterpret_cast<FnCanRecruit1040>(g_gameBase + RVA_CAN_RECRUIT_1040);
+    auto fnRecruitDistOk  = reinterpret_cast<FnRecruitDistOk>(g_gameBase + RVA_RECRUIT_DIST_OK);
+    auto fnGetOrderCritA  = reinterpret_cast<FnGetOrderCritA>(g_gameBase + RVA_GET_ORDER_CRIT_A);
+    auto fnEvalCriteria   = reinterpret_cast<FnEvalCriteria>(g_gameBase + RVA_EVAL_CRITERIA);
+    auto fnSetFilterEnt   = reinterpret_cast<FnSetFilterEnt>(g_gameBase + RVA_SET_FILTER_ENTITY);
+
+    PoolMeta incPool{};
+    if (!ReadPoolMeta(RVA_LAW_INCIDENT_POOL, incPool)) return;
+    PoolMeta pedPool{};
+    if (!ReadPoolMeta(RVA_PED_POOL, pedPool)) return;
+    PoolMeta ambPool{};
+    bool ambPoolOk = ReadPoolMeta(RVA_AMBIENT_LAW_POOL, ambPool);
+
+    uint32_t svc1Cap = 0, svc1Cnt = 0;
+    uintptr_t svcTable = g_gameBase + RVA_DISPATCH_SERVICES;
+    if (IsReadableMem(svcTable + sizeof(uintptr_t), sizeof(uintptr_t))) {
+        uintptr_t svc1 = *reinterpret_cast<const uintptr_t*>(svcTable + sizeof(uintptr_t));
+        if (svc1 && IsReadableMem(svc1, 0xC4)) {
+            svc1Cap = *reinterpret_cast<const uint32_t*>(svc1 + 0xB8);
+            svc1Cnt = *reinterpret_cast<const uint32_t*>(svc1 + 0xBC);
+        }
+    }
+
+    uint32_t incLimit = incPool.count < 128u ? incPool.count : 128u;
+    for (uint32_t i = 0; i < incLimit; ++i) {
+        uint32_t fl = 0;
+        if (!SafeReadT(incPool.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+        if ((fl & incPool.mask) != incPool.mask) continue;
+        uintptr_t inc = incPool.base + static_cast<uintptr_t>(i) * incPool.stride;
+        if (!IsReadableMem(inc, 0xB270)) continue;
+        uint32_t activeState = *reinterpret_cast<const uint32_t*>(inc + 0x2B58);
+        if (activeState != 1) continue;
+        uint32_t susHandle = *reinterpret_cast<const uint32_t*>(inc + 0x2A78);
+        if (susHandle == 0 || (g_fnIsLocalPlayer && g_fnIsLocalPlayer(susHandle))) continue;
+        Track* tr = FindTrackBySlot(susHandle);
+        uintptr_t susObj = 0;
+        EntityRef susRef{};
+        if (tr && tr->active) {
+            susRef = tr->ref;
+            if (g_fnResolve) susObj = g_fnResolve(&susRef);
+        } else {
+            uint32_t sIdx = susHandle & 0x1FFFFu;
+            if (sIdx < pedPool.count) {
+                uintptr_t cand = pedPool.base + static_cast<uintptr_t>(sIdx) * pedPool.stride;
+                uint32_t candRaw = 0;
+                if (SafeReadT(cand + 0x9C, candRaw) && candRaw == susHandle) {
+                    susObj = cand;
+                    g_fnBuildRef(reinterpret_cast<void*>(cand), &susRef, 2);
+                }
+            }
+        }
+        if (!susRef.Valid() || !DoesEntityExist(susRef)) continue;
+        Vec3 susPos = Native_GetEntityCoords(susRef);
+        uint32_t incB238 = *reinterpret_cast<const uint32_t*>(inc + 0xB238);
+        uintptr_t orderMgr = *reinterpret_cast<const uintptr_t*>(inc + 0x2AB8);
+        uintptr_t ordInfo = 0;
+        uint8_t ordDes = 0, ordAct = 0, ordRecr = 0;
+        if (orderMgr && IsReadableMem(orderMgr, 0x40)) {
+            uintptr_t arrPtr = *reinterpret_cast<const uintptr_t*>(orderMgr + 0x10 + 1 * 0x10);
+            uint16_t arrCnt  = *reinterpret_cast<const uint16_t*>(orderMgr + 0x18 + 1 * 0x10);
+            if (arrPtr && arrCnt > 0 && arrCnt <= 32 && IsReadableMem(arrPtr, static_cast<size_t>(arrCnt) * 0x50)) {
+                ordInfo = *reinterpret_cast<const uintptr_t*>(arrPtr + 0x20);
+                ordDes  = *reinterpret_cast<const uint8_t*>(arrPtr + 0x35);
+                ordAct  = *reinterpret_cast<const uint8_t*>(arrPtr + 0x36);
+                ordRecr = *reinterpret_cast<const uint8_t*>(arrPtr + 0x41);
+            }
+        }
+        void* critA = ordInfo ? fnGetOrderCritA(reinterpret_cast<void*>(ordInfo)) : nullptr;
+
+        int logged = 0;
+        uint32_t pedLimit = pedPool.count < 1024u ? pedPool.count : 1024u;
+        for (uint32_t p = 0; p < pedLimit && logged < 6; ++p) {
+            if (pedPool.flags > 0x10000ULL && pedPool.mask != 0) {
+                uint32_t pfl = 0;
+                if (!SafeReadT(pedPool.flags + static_cast<uintptr_t>(p) * 4, pfl)) continue;
+                if ((pfl & pedPool.mask) != pedPool.mask) continue;
+            }
+            uintptr_t copObj = pedPool.base + static_cast<uintptr_t>(p) * pedPool.stride;
+            uint32_t copRaw = 0;
+            if (!SafeReadT(copObj + 0x9C, copRaw) || copRaw == 0) continue;
+            EntityRef copRef{};
+            g_fnBuildRef(reinterpret_cast<void*>(copObj), &copRef, 2);
+            if (!copRef.Valid() || !DoesEntityExist(copRef)) continue;
+            if (!IsPedACopFast(copRaw, copRef) || IsPedDeadOrDying(copRef)) continue;
+            Vec3 cpos = Native_GetEntityCoords(copRef);
+            float dx = cpos.x - susPos.x, dy = cpos.y - susPos.y, dz = cpos.z - susPos.z;
+            float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist > 140.0f) continue;
+
+            void* loc = fnGetLawOrder(copRaw);
+            void* ord = nullptr;
+            uint8_t queued = 0;
+            if (loc && IsReadableMem(reinterpret_cast<uintptr_t>(loc), 0x34)) {
+                queued = *reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(loc) + 0x30);
+                uint32_t ordId = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(loc) + 0x14);
+                if (ordId != 0) ord = fnGetCOrder(ordId);
+            }
+            // Log both unassigned cops (ord==0) AND cops with an active COrder within 90m so passing patrol cars with patrol/other orders are never missed
+            if (ord != nullptr && dist > 90.0f) continue;
+
+            bool inAmbPool = false;
+            if (ambPoolOk) {
+                uint32_t ambLim = ambPool.count < 2048u ? ambPool.count : 2048u;
+                for (uint32_t a = 0; a < ambLim; ++a) {
+                    uint32_t afl = 0;
+                    if (!SafeReadT(ambPool.flags + static_cast<uintptr_t>(a) * 4, afl)) continue;
+                    if ((afl & ambPool.mask) != ambPool.mask) continue;
+                    uintptr_t entry = ambPool.base + static_cast<uintptr_t>(a) * ambPool.stride;
+                    uintptr_t owner = 0;
+                    if (SafeReadT(entry + 0x8, owner) && (owner & ~0xFULL) == copObj) {
+                        inAmbPool = true;
+                        break;
+                    }
+                }
+            }
+
+            uint32_t law3C = 0;
+            if (g_fnGetLawComp) {
+                void* lc = g_fnGetLawComp(copRaw);
+                if (lc && IsReadableMem(reinterpret_cast<uintptr_t>(lc), 0x40)) {
+                    law3C = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(lc) + 0x3C);
+                }
+            }
+            int canRecr = fnCanRecruitPed(reinterpret_cast<void*>(inc), reinterpret_cast<void*>(copObj)) ? 1 : 0;
+            int f0F20   = fnCanRecruit0F20(reinterpret_cast<void*>(copObj), reinterpret_cast<void*>(inc)) ? 1 : 0;
+            int f1040   = fnCanRecruit1040(reinterpret_cast<void*>(copObj)) ? 1 : 0;
+            // Sub-checks of 0x005E1040:
+            int subB2F4 = reinterpret_cast<bool(*)(void*)>(g_gameBase + 0x00B2F490)(reinterpret_cast<void*>(copObj)) ? 1 : 0;
+            uint32_t copA4 = 0;
+            SafeReadT(copObj + 0xA4, copA4);
+            int subA4 = ((copA4 & 0xFFFEu) != 0x7FFEu) ? 1 : 0;
+            void* c34 = reinterpret_cast<void*(*)(uint32_t)>(g_gameBase + 0x04E591D0)(copRaw);
+            int subC34b0 = c34 ? (reinterpret_cast<bool(*)(void*)>(g_gameBase + 0x00548080)(c34) ? 1 : 0) : -1;
+            int sub9120 = (subC34b0 == 1) ? (reinterpret_cast<bool(*)(uint32_t)>(g_gameBase + 0x04E59120)(copRaw) ? 1 : 0) : -1;
+            int subEBE0 = reinterpret_cast<bool(*)(uint32_t)>(g_gameBase + 0x04ECEBE0)(copRaw) ? 1 : 0;
+            int distOk  = ordInfo ? (fnRecruitDistOk(reinterpret_cast<void*>(inc), reinterpret_cast<void*>(copObj), reinterpret_cast<void*>(ordInfo)) ? 1 : 0) : -1;
+            int critOk  = -1;
+            if (critA && susObj) {
+                alignas(32) uint8_t filterCtx[0x120] = {};
+                filterCtx[2] = 1;
+                fnSetFilterEnt(filterCtx, 0, reinterpret_cast<void*>(susObj));
+                fnSetFilterEnt(filterCtx, 1, reinterpret_cast<void*>(copObj));
+                critOk = fnEvalCriteria(critA, filterCtx) ? 1 : 0;
+            }
+            int inVeh = IsPedInAnyVehicle(copRef, false) ? 1 : 0;
+            LogMsg("[RECR-DIAG] inc=%u tr=%d sus=0x%X cop=0x%X dist=%.1f inVeh=%d loc=%d hasOrd=%d q=%u inPool=%d canRecr=%d f0F20=%d f1040=%d(b2=%d a4=%d c34=%d n91=%d eb=%d) distOk=%d critA=%d(ptr=%d) svc1q=%u/%u ord=%u/%u/r%u incB238=%u law3C=0x%X",
+                   i, (tr && tr->active) ? 1 : 0, susHandle, copRaw, dist, inVeh, loc ? 1 : 0, ord ? 1 : 0, queued, inAmbPool ? 1 : 0,
+                   canRecr, f0F20, f1040, subB2F4, subA4, subC34b0, sub9120, subEBE0, distOk, critOk, critA ? 1 : 0,
+                   svc1Cnt, svc1Cap, ordAct, ordDes, ordRecr, incB238, law3C);
+            if (subB2F4 == 0) {
+                uint8_t f37 = 0; SafeReadT(copObj + 0x37, f37);
+                uint32_t e8 = 0; SafeReadT(copObj + 0xE8, e8);
+                uint32_t popType = (e8 >> 18) & 0xFu;
+
+                int bE59 = -1;
+                void* cFA = reinterpret_cast<void*(*)(uint32_t)>(g_gameBase + 0x04FA1860)(copRaw);
+                if (cFA && IsReadableMem(reinterpret_cast<uintptr_t>(cFA) + 0xE59, 1)) {
+                    bE59 = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(cFA) + 0xE59) & 0x10) ? 1 : 0;
+                }
+
+                uint32_t t940 = reinterpret_cast<uint32_t(*)(uint32_t)>(g_gameBase + 0x04E23940)(copRaw);
+                int c5125 = reinterpret_cast<bool(*)(void*, uint32_t)>(g_gameBase + 0x05125400)(reinterpret_cast<void*>(copObj), t940) ? 1 : 0;
+                uint32_t r3e90 = reinterpret_cast<uint32_t(*)(void*)>(g_gameBase + 0x00263E90)(reinterpret_cast<void*>(copObj));
+
+                int l22 = -1, lAE = -1;
+                if (g_fnGetLawComp) {
+                    void* lc = g_fnGetLawComp(copRaw);
+                    if (lc && IsReadableMem(reinterpret_cast<uintptr_t>(lc), 0xB0)) {
+                        l22 = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(lc) + 0x22) & 0x4) ? 1 : 0;
+                        lAE = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(lc) + 0xAE) & 0x4) ? 1 : 0;
+                    }
+                }
+
+                int c820 = -1;
+                void* p820 = reinterpret_cast<void*(*)(uint32_t)>(g_gameBase + 0x04EDA820)(copRaw);
+                if (p820 && IsReadableMem(reinterpret_cast<uintptr_t>(p820), 0x18)) {
+                    uint32_t x10 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p820) + 0x10);
+                    uint32_t x14 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(p820) + 0x14);
+                    c820 = reinterpret_cast<bool(*)(uint32_t, uint32_t, uint32_t, uint32_t, uint8_t)>(
+                        g_gameBase + 0x05478B60)(x10, x14, 0, 0, 1) ? 1 : 0;
+                }
+
+                LogMsg("[B2-DIAG] cop=0x%X f37=%u e59=%d t940=%u c5125=%d r3e90=0x%X pop=%u l22=%d lAE=%d c820=%d",
+                       copRaw, f37 & 1u, bE59, t940, c5125, r3e90, popType, l22, lAE, c820);
+            }
+            ++logged;
+        }
+    }
+}
+
+static void ScriptMain() {
+    LogMsg("=== PursuitDispatch v1.26 started (tick=%dms requireFleeing=%d speedMin=%.2f minStars=%d starSteps=%d/%d/%d/%ds nativeAutoPatch=%d(active=%d/%zu) idleCopPatch=%d(%d) staleOrdPatch=%d(%d) patrolQuota=%d(%d/%d/%d/%d/%d) manualDispatch=%d dispatchInitial=%d dispatchTier=%d dispatchInterval=%d-%ds escapeTask=%d escapeSpeed=%.1f escapeReissue=%dms maxReq=%d attachDesc=%d testKey=%d(0x%02X shift=%d dist=%.1fm road=%d nativeReport=%d testStars=%d diagOrd=%d diagRecr=%d spawnVeh=%d spawnPed=%d) ===",
+           g_cfg.tickMs, g_cfg.requireFleeing ? 1 : 0, g_cfg.fleeSpeedMin, g_cfg.minStars,
+           g_cfg.star1To2Sec, g_cfg.star2To3Sec, g_cfg.star3To4Sec, g_cfg.star4To5Sec,
+           g_cfg.nativeAutoDispatchPatch ? 1 : 0, g_autoDispatchPatchedCount, kAutoDispatchGateCount,
+           g_cfg.freeroamIdleCopRecruit ? 1 : 0, g_idleCopGatePatched ? 1 : 0,
+           g_cfg.freeroamStaleOrderReassign ? 1 : 0, g_staleOrdGatePatched ? 1 : 0,
+           g_cfg.patrolQuotaBoostEnabled ? 1 : 0,
+           g_cfg.patrolQuotaStars[0], g_cfg.patrolQuotaStars[1], g_cfg.patrolQuotaStars[2],
+           g_cfg.patrolQuotaStars[3], g_cfg.patrolQuotaStars[4],
+           g_cfg.manualDispatchEnabled ? 1 : 0,
+           g_cfg.dispatchInitial ? 1 : 0, g_cfg.dispatchOnTier ? 1 : 0,
+           g_cfg.dispatchIntervalMinSec, g_cfg.dispatchIntervalMaxSec,
+           g_cfg.escapeTaskEnabled ? 1 : 0, g_cfg.escapeSpeed, g_cfg.escapeReissueMs,
+           g_cfg.maxDispatchRequests, g_cfg.attachDescription ? 1 : 0,
+           g_cfg.testSpawnKeyEnabled ? 1 : 0, g_cfg.testSpawnKeyVk, g_cfg.testSpawnRequireShift ? 1 : 0,
+           g_cfg.testSpawnDistance, g_cfg.testSpawnSnapRoad ? 1 : 0, g_cfg.testSpawnUseNativeReportCrime ? 1 : 0,
+           g_cfg.testSpawnStars,
+           g_cfg.diagOrderLog ? 1 : 0, g_cfg.diagRecruitLog ? 1 : 0, vh::spawnVehicle ? 1 : 0, vh::spawnPed ? 1 : 0);
+    LogMsg("[MISSION-GUARD] enabled=%d resumeDelayMs=%d flag=%d", g_cfg.missionGuardEnabled ? 1 : 0,
+           g_cfg.missionGuardResumeDelayMs, mission_guard::ReadMissionFlag(g_gameBase) ? 1 : 0);
+    RefreshGameLanguage(GetTickCount64(), true);
+    const DWORD pollMs = 50u;
+    const bool hasCutsceneNative = IsNativeAvailable(mission_guard::HASH_IS_CUTSCENE_PLAYING);
+    const DWORD myPid = GetCurrentProcessId();
+    DWORD lastStats = GetTickCount();
+    DWORD lastDiagMs = 0;
+    DWORD lastPursuitTickMs = 0;
+    DWORD lastPatchRetryMs = 0;
+    bool testKeyWasDown = false;
+    DWORD lastTestSpawnMs = 0;
+    while (!g_stopRequested.load(std::memory_order_acquire)) {
+        DWORD now = GetTickCount();
+        bool cutscenePlaying = false;
+        if (hasCutsceneNative) {
+            vh::nativeInit(mission_guard::HASH_IS_CUTSCENE_PLAYING);
+            uint64_t* r = vh::nativeCall();
+            cutscenePlaying = r && ((r[0] & 0xFF) != 0);
+        }
+        auto mt = g_missionGuard.Update(g_gameBase, now, cutscenePlaying);
+        if (mt == mission_guard::kEntered) {
+            LogMsg("[MISSION-GUARD] SUSPEND mission=%d pedSwap=%d cutscene=%d — restoring engine patches and ending all pursuit tracks",
+                   g_missionGuard.lastMissionFlag ? 1 : 0,
+                   g_missionGuard.lastPedSwap ? 1 : 0,
+                   g_missionGuard.lastCutscene ? 1 : 0);
+            g_missionSuspended.store(true, std::memory_order_release);
+            RestoreNativeAutoDispatchPatch();
+            g_scanner.Maintain(GetTickCount64(), false);
+            lastPatchRetryMs = now;
+            for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) CleanupTrack(g_tracks[i], now, "mission_guard");
+            ClearAllVehEscapes();
+        } else if (mt == mission_guard::kExited) {
+            LogMsg("[MISSION-GUARD] RESUME flag=0 — reinstalling engine patches");
+            g_missionSuspended.store(false, std::memory_order_release);
+            InstallNativeAutoDispatchPatch();
+        } else if (!g_missionGuard.IsSuspended() && g_missionSuspended.load(std::memory_order_acquire)) {
+            // Mission/PedSwap cleared between DllMain and first ScriptMain tick.
+            g_missionSuspended.store(false, std::memory_order_release);
+            InstallNativeAutoDispatchPatch();
+        }
+        if (g_missionGuard.IsSuspended()) {
+            if (AnyEnginePatchInstalled() && (now - lastPatchRetryMs) >= 1000u) {
+                lastPatchRetryMs = now;
+                RestoreNativeAutoDispatchPatch();
+            }
+            vh::scriptWait(pollMs);
+            continue;
+        }
+        if (g_cfg.testSpawnKeyEnabled && g_cfg.testSpawnKeyVk > 0) {
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            bool focused = (fgPid == myPid);
+            bool shiftDown = !g_cfg.testSpawnRequireShift || ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+            bool keyDown = focused && shiftDown && ((GetAsyncKeyState(g_cfg.testSpawnKeyVk) & 0x8000) != 0);
+            if (keyDown && !testKeyWasDown && (now - lastTestSpawnMs) >= 2500u) {
+                lastTestSpawnMs = now;
+                SpawnPursuitTestVehicle(now);
+                now = GetTickCount();
+            }
+            testKeyWasDown = keyDown;
+        }
+        if (lastPursuitTickMs == 0 || (now - lastPursuitTickMs) >= static_cast<DWORD>(g_cfg.tickMs)) {
+            lastPursuitTickMs = now;
+            fast_mem::BeginTick(now);
+            const ULONGLONG now64 = GetTickCount64();
+            RefreshGameLanguage(now64);
+            TickPursuit(now, now64);
+            ApplyPatrolQuotaBoost();
+            bool anyActive = false;
+            for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) { anyActive = true; break; }
+            g_scanner.Maintain(now64, anyActive);
+        }
+        if ((g_cfg.diagOrderLog || g_cfg.diagRecruitLog) && (lastDiagMs == 0 || (now - lastDiagMs) >= 2000u)) {
+            lastDiagMs = now;
+            if (g_cfg.diagOrderLog) DumpDispatchOrderDiag();
+            if (g_cfg.diagRecruitLog) DumpRecruitDiag();
+        }
+        if (g_cfg.debugLog && g_logFile && (now - lastStats) >= 10000u) {
+            lastStats = now; int active = 0; for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) ++active;
+            LogMsg("[STATS] activeTracks=%d idleCopUnlocked=%u staleOrderReassigned=%u",
+                   active,
+                   g_statIdleCopUnlocked.load(std::memory_order_relaxed),
+                   g_statStaleOrderReassigned.load(std::memory_order_relaxed));
+        }
+        vh::scriptWait(pollMs);
+    }
+    for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) CleanupTrack(g_tracks[i], GetTickCount(), "script_exit");
+    LogMsg("ScriptMain exiting cleanly");
+}
+
+BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hMod);
+        g_hModule = hMod;
+        InitPathsAndConfig();
+        if (!vh::Init()) { if (g_logFile) fprintf(g_logFile, "[INIT] ViceHook.dll exports not found — mod disabled\n"); return TRUE; }
+        g_gameBase = vh::getGameBase();
+        uint32_t ts = 0;
+        if (!g_gameBase || !ValidateGameTimestamp(g_gameBase, ts)) {
+            LogMsg("[INIT] Unsupported game build (base=0x%llX timestamp=%u, expected=%u) — mod disabled",
+                   (unsigned long long)g_gameBase, ts, EXPECTED_PE_TIMESTAMP);
+            return TRUE;
+        }
+        g_fnResolve = reinterpret_cast<FnResolveEntity>(g_gameBase + RVA_RESOLVE_ENTITY);
+        g_fnBuildRef = reinterpret_cast<FnBuildRef>(g_gameBase + RVA_BUILD_ENTITY_REF);
+        g_fnGetLawComp = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_LAW_COMP);
+        g_fnIsPedACop = reinterpret_cast<FnIsPedACopEng>(g_gameBase + RVA_IS_PED_A_COP);
+        g_fnIsLocalPlayer = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_LOCAL_PLAYER);
+        g_fnIsPlayerCompanion = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_PLAYER_COMPANION);
+        g_fnHasC4A = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_HAS_PED_C4A);
+        g_fnGetC4A = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_C4A);
+        g_fnHasC40 = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_HAS_PED_C40);
+        g_fnAttachC4A = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C4A);
+        g_fnAttachC40 = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C40);
+        g_fnThreshold = reinterpret_cast<FnWantedThreshold>(g_gameBase + RVA_WANTED_THRESHOLD);
+        g_fnCrimeDescHash = reinterpret_cast<FnResolveCrimeHash>(g_gameBase + RVA_CRIME_DESC_HASH);
+        g_fnReportInit = reinterpret_cast<FnCrimeReportInit>(g_gameBase + RVA_CRIME_REPORT_INIT);
+        g_fnReportSetup = reinterpret_cast<FnCrimeReportSetup>(g_gameBase + RVA_CRIME_REPORT_SETUP);
+        g_fnCapturePedDesc = reinterpret_cast<FnCapturePedDesc>(g_gameBase + RVA_CAPTURE_PED_DESC);
+        g_fnCaptureVehDesc = reinterpret_cast<FnCaptureVehDesc>(g_gameBase + RVA_CAPTURE_VEH_DESC);
+        g_fnReportFin = reinterpret_cast<FnCrimeReportFin>(g_gameBase + RVA_CRIME_REPORT_FIN);
+        g_fnReportCrime = reinterpret_cast<FnLawReportCrime>(g_gameBase + RVA_LAW_REPORT_CRIME);
+        g_fnRaiseWanted = reinterpret_cast<FnRaiseWanted>(g_gameBase + RVA_RAISE_WANTED);
+        g_fnClearWanted = reinterpret_cast<FnClearWanted>(g_gameBase + RVA_CLEAR_WANTED);
+        g_fnGetLawOrder = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_LAW_ORDER);
+        g_fnGetCOrder = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_CORDER);
+        g_fnGetIncident = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_INCIDENT_BY_ID);
+        g_fnResolvePedByRaw = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_RESOLVE_PED_BY_RAW);
+        g_fnGetPercComp = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PERCEPTION_COMP);
+        g_fnGetPercEntry = reinterpret_cast<FnPercEntry>(g_gameBase + RVA_GET_PERCEPTION_ENTRY);
+        g_fnLocalToWorld = reinterpret_cast<FnLocalToWorld>(g_gameBase + RVA_LOCAL_TO_WORLD);
+        g_fnOrigCheckDispType = reinterpret_cast<FnCheckDispType>(g_gameBase + RVA_ORIG_CHECK_DISP_TYPE);
+        g_fnOrigCanReassign = reinterpret_cast<FnCanReassignOld>(g_gameBase + RVA_ORIG_CAN_REASSIGN);
+        bool acInit = ArrestCoord::Init();
+        g_scanner.Init(g_gameBase);
+        LogMsg("[INIT] GTA VI v1.0.2.1 verified (base=0x%llX ts=%u); ArrestCoord init=%d",
+               (unsigned long long)g_gameBase, ts, acInit ? 1 : 0);
+        if (g_cfg.enabled) {
+            const bool initMission = g_cfg.missionGuardEnabled &&
+                (mission_guard::ReadMissionFlag(g_gameBase) || mission_guard::ReadPedSwapActive(g_gameBase));
+            g_missionSuspended.store(initMission, std::memory_order_release);
+            if (!initMission) {
+                InstallNativeAutoDispatchPatch();
+            } else {
+                LogMsg("[INIT] Mission/PedSwap flag already active — deferring engine patches until MissionGuard resumes");
+            }
+            vh::scriptRegister(hMod, ScriptMain);
+        } else {
+            LogMsg("[INIT] Disabled via PursuitDispatch.ini");
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_stopRequested.store(true, std::memory_order_release);
+        g_missionSuspended.store(true, std::memory_order_release);
+        if (vh::scriptUnregister) vh::scriptUnregister(hMod);
+        RestoreNativeAutoDispatchPatch();
+        FreeRecruitHookStubs();
+        g_scanner.Shutdown(false);
+        ArrestCoord::Shutdown(false);
+        if (g_logFile) { fflush(g_logFile); fclose(g_logFile); g_logFile = nullptr; }
+    }
+    return TRUE;
+}
