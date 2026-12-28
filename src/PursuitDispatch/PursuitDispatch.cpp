@@ -377,7 +377,17 @@ static inline uint64_t CallU64E(uint64_t h, const EntityRef& e) {
     return r ? r[0] : 0ULL;
 }
 static inline bool IsNativeAvailable(uint64_t h) {
-    return vh::nativeExists ? (vh::nativeExists(h) != 0) : true;
+    if (!vh::nativeExists) return true;
+    struct CacheEntry { uint64_t hash; uint8_t valid; uint8_t exists; };
+    static CacheEntry s_cache[64] = {};
+    static uint32_t   s_next = 0;
+    for (int i = 0; i < 64; ++i) {
+        if (s_cache[i].valid && s_cache[i].hash == h) return s_cache[i].exists != 0;
+    }
+    const bool ex = (vh::nativeExists(h) != 0);
+    s_cache[s_next & 63u] = { h, 1u, static_cast<uint8_t>(ex ? 1u : 0u) };
+    ++s_next;
+    return ex;
 }
 static inline Vec3 Native_GetEntityForwardVector(const EntityRef& e) {
     vh::nativeInit(N_GET_ENTITY_FORWARD_VECTOR); PushEntity(e);
@@ -1674,6 +1684,11 @@ static bool Hook_CanReassignFromOldInc(void* newInc, uint32_t copRaw, uint32_t o
                     g_recruitHookActive.fetch_sub(1, std::memory_order_acq_rel);
                     return false;
                 }
+                if (allow && oldSusRaw != 0u && oldSusObj != nullptr && !oldDeadBit && oldC4A != nullptr && oldWL > 0) {
+                    // Prevent native zero-hysteresis ping-pong between two live NPC LAW incidents;
+                    // fall through to Rule B/C/D below which enforce strict distance hysteresis.
+                    allow = false;
+                }
             }
         }
     }
@@ -2196,7 +2211,14 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
             }
             EntityRef ref{};
             g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
-            if (!ref.Valid() || ref == playerPed || !DoesEntityExist(ref) || IsPedAPlayer(ref)) continue;
+            if (!ref.Valid() || ref == playerPed || !DoesEntityExist(ref)) continue;
+            const Vec3 sPos = Native_GetEntityCoords(ref);
+            const float dx = sPos.x - playerPos.x;
+            const float dy = sPos.y - playerPos.y;
+            const float dz = sPos.z - playerPos.z;
+            if ((dx * dx + dy * dy + dz * dz) > armedRadiusSq) continue;
+            if (!FindArmedSlot(rawSlot) && !Native_IsPedArmed(ref, 7)) continue;
+            if (IsPedAPlayer(ref)) continue;
             if ((secondaryPed.Valid() && ref == secondaryPed) ||
                 (playerPed.Valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerPed, ref)) ||
                 (playerRelGrp != 0u && CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref) == playerRelGrp)) {
@@ -2207,11 +2229,6 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
                 ClearArmedSlot(rawSlot);
                 continue;
             }
-            const Vec3 sPos = Native_GetEntityCoords(ref);
-            const float dx = sPos.x - playerPos.x;
-            const float dy = sPos.y - playerPos.y;
-            const float dz = sPos.z - playerPos.z;
-            if ((dx * dx + dy * dy + dz * dz) > armedRadiusSq) continue;
             if (IsPedInAnyVehicle(ref, false) || IsPedCuffed(ref) ||
                 ArrestCoord::IsSuspectOwned(rawSlot, now64) ||
                 CallBoolE(N_IS_PED_FATALLY_INJURED, ref)) {
@@ -2310,6 +2327,11 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
             const bool ragdoll = CallBoolE(N_IS_PED_RAGDOLL, ref);
             const bool nonLethalDown = knockedOut || stunned || ragdoll;
             if (nonLethalDown) {
+                if (g_cfg.persistWantedNpcs) {
+                    if (PersistedSuspect* ps = FindPersistedBySlot(rawSlot)) {
+                        ps->lastSeenMs = nowMs;
+                    }
+                }
                 if (tr) {
                     tr->lastSeenMs = nowMs;
                     if (!tr->nonLethalDownNoted) {
@@ -2325,13 +2347,13 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
             }
         }
         const bool inVeh = IsPedInAnyVehicle(ref, false);
+        const EntityRef curVeh = inVeh ? GetVehiclePedIsIn(ref, false) : EntityRef{};
         if (g_cfg.persistWantedNpcs && playerPed.Valid()) {
             const Vec3 sPos = Native_GetEntityCoords(ref);
             const float dx = sPos.x - playerPos.x;
             const float dy = sPos.y - playerPos.y;
             const float dz = sPos.z - playerPos.z;
             const float distPlr = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const EntityRef curVeh = inVeh ? GetVehiclePedIsIn(ref, false) : EntityRef{};
             MaintainPersistedSuspect(rawSlot, pedObj, ref, curVeh, distPlr, nowMs);
         }
         if (g_cfg.armedNoFleeWanted && !inVeh) {
@@ -2342,9 +2364,8 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
         if (!tr) {
             if (g_cfg.requireFleeing && !fleeing) continue;
             if (inVeh && g_cfg.escapeTaskEnabled) {
-                const EntityRef veh = GetVehiclePedIsIn(ref, false);
-                const EntityRef drv = veh.Valid() ? GetPedInVehicleSeat(veh, -1) : EntityRef{};
-                const bool eligible = veh.Valid() && drv.Valid() && !IsPedDeadOrDying(drv) && !IsPedAPlayer(drv) &&
+                const EntityRef drv = curVeh.Valid() ? GetPedInVehicleSeat(curVeh, -1) : EntityRef{};
+                const bool eligible = curVeh.Valid() && drv.Valid() && !IsPedDeadOrDying(drv) && !IsPedAPlayer(drv) &&
                                       (drv == ref || !IsPedACopFast(0, drv));
                 if (!eligible) {
                     if ((nowMs - s_lastNoDriverSkipLogMs) >= 5000u) {
@@ -2861,6 +2882,8 @@ static void ApplyPatrolQuotaBoost() {
     if (!IsReadableMem(flagsArr, static_cast<size_t>(maxCount) * 4)) return;
 
     int activeLawIncidents = 0;
+    uint32_t singleIdx = 0;
+    uintptr_t singleInc = 0;
     for (uint32_t i = 0; i < maxCount; ++i) {
         uint32_t fl = reinterpret_cast<const uint32_t*>(flagsArr)[i];
         if ((fl & mask) != mask) continue;
@@ -2868,21 +2891,19 @@ static void ApplyPatrolQuotaBoost() {
         if (!IsReadableMem(inc, 0x2C30)) continue;
         if (*reinterpret_cast<const uint8_t*>(inc + 0x2B58) == 1) {
             ++activeLawIncidents;
+            if (activeLawIncidents > 1) return;
+            singleIdx = i;
+            singleInc = inc;
         }
     }
-    if (activeLawIncidents > 1) return;
+    if (activeLawIncidents != 1 || singleInc == 0) return;
 
-    for (uint32_t i = 0; i < maxCount; ++i) {
-        uint32_t fl = reinterpret_cast<const uint32_t*>(flagsArr)[i];
-        if ((fl & mask) != mask) continue;
-        uintptr_t inc = dataBase + static_cast<uintptr_t>(i) * stride;
-        if (!IsReadableMem(inc, 0x2C30)) continue;
-
-        uint8_t activeState = *reinterpret_cast<const uint8_t*>(inc + 0x2B58);
-        if (activeState != 1) continue;
+    {
+        const uint32_t i = singleIdx;
+        const uintptr_t inc = singleInc;
         uint32_t susHandle = *reinterpret_cast<const uint32_t*>(inc + 0x2A78);
-        if (susHandle == 0) continue;
-        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(susHandle)) continue;
+        if (susHandle == 0) return;
+        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(susHandle)) return;
 
         int stars = 0;
         for (int t = 0; t < MAX_TRACKS; ++t) {
@@ -2891,21 +2912,21 @@ static void ApplyPatrolQuotaBoost() {
                 break;
             }
         }
-        if (stars < 1 || stars > 5) continue;
+        if (stars < 1 || stars > 5) return;
         int targetDes = g_cfg.patrolQuotaStars[stars - 1];
-        if (targetDes <= 0) continue;
+        if (targetDes <= 0) return;
         if (targetDes > 12) targetDes = 12;
 
         uintptr_t orderMgr = *reinterpret_cast<const uintptr_t*>(inc + 0x2AB8);
-        if (!orderMgr || !IsReadableMem(orderMgr, 0x110)) continue;
+        if (!orderMgr || !IsReadableMem(orderMgr, 0x110)) return;
         int32_t stageIdx = *reinterpret_cast<const int32_t*>(orderMgr + 0x104);
-        if (stageIdx < 1 || stageIdx > 4) continue;
+        if (stageIdx < 1 || stageIdx > 4) return;
 
         // svc=1 (automobile police patrol dispatch)
         uintptr_t arrPtr = *reinterpret_cast<const uintptr_t*>(orderMgr + 0x10 + 1 * 0x10);
         uint16_t arrCnt  = *reinterpret_cast<const uint16_t*>(orderMgr + 0x18 + 1 * 0x10);
-        if (!arrPtr || arrCnt == 0 || arrCnt > 32) continue;
-        if (!IsWritableMem(arrPtr, static_cast<size_t>(arrCnt) * 0x50)) continue;
+        if (!arrPtr || arrCnt == 0 || arrCnt > 32) return;
+        if (!IsWritableMem(arrPtr, static_cast<size_t>(arrCnt) * 0x50)) return;
 
         int targetIdx = -1;
         for (uint16_t j = 0; j < arrCnt; ++j) {
@@ -2921,7 +2942,7 @@ static void ApplyPatrolQuotaBoost() {
             uint8_t en0 = *reinterpret_cast<const uint8_t*>(arrPtr + 0x44);
             if (en0 != 0) targetIdx = 0;
         }
-        if (targetIdx < 0) continue;
+        if (targetIdx < 0) return;
 
         uintptr_t ord = arrPtr + static_cast<uintptr_t>(targetIdx) * 0x50;
         uint8_t curDes = *reinterpret_cast<const uint8_t*>(ord + 0x35);

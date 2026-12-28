@@ -24,38 +24,62 @@ namespace fast_mem {
 struct RegionEntry {
     uintptr_t base;
     uintptr_t end;
+    DWORD     stampMs;
     bool      writable;
 };
 
 struct Cache {
-    static constexpr int   kCapacity  = 32;
-    static constexpr DWORD kRefreshMs = 30000u; // 30s TTL: avoids per-tick VirtualQuery VAD-lock contention with game streaming threads
+    static constexpr int      kCapacity  = 128;
+    static constexpr DWORD    kRefreshMs = 120000u; // 120s per-entry TTL; amortized 1-entry eviction eliminates 30s VirtualQuery spikes
+    static constexpr uint32_t kFreshMask = 0xFFu;   // check GetTickCount() at most once every 256 reads when BeginTick isn't called
     RegionEntry entries[kCapacity]{};
-    int         count       = 0;
-    int         nextEvict   = 0;
-    int         lastHit     = 0;
-    DWORD       tickStampMs = 0;
+    int         count        = 0;
+    int         nextEvict    = 0;
+    int         lastHit      = 0;
+    int         scanCursor   = 0;
+    DWORD       lastNowMs    = 0;
+    uint32_t    checkCounter = 0;
+
+    inline void EvictOneExpired(DWORD now) {
+        if (count <= 0) return;
+        if (scanCursor >= count) scanCursor = 0;
+        for (int step = 0; step < count; ++step) {
+            const int idx = (scanCursor + step) % count;
+            if ((now - entries[idx].stampMs) >= kRefreshMs) {
+                const int lastIdx = count - 1;
+                if (idx != lastIdx) {
+                    entries[idx] = entries[lastIdx];
+                    if (lastHit == lastIdx) lastHit = idx;
+                }
+                --count;
+                if (lastHit >= count) lastHit = 0;
+                if (nextEvict >= count) nextEvict = 0;
+                scanCursor = (count > 0) ? (idx % count) : 0;
+                return;
+            }
+        }
+        scanCursor = (scanCursor + 1) % count;
+    }
+
+    inline void InvalidateAll() {
+        count      = 0;
+        nextEvict  = 0;
+        lastHit    = 0;
+        scanCursor = 0;
+    }
 
     inline void BeginTick(DWORD nowMs = 0) {
-        if (count == 0) return;
+        checkCounter = 0;
         DWORD now = nowMs ? nowMs : GetTickCount();
-        if ((now - tickStampMs) >= kRefreshMs) {
-            count       = 0;
-            nextEvict   = 0;
-            lastHit     = 0;
-            tickStampMs = now;
-        }
+        lastNowMs = now;
+        EvictOneExpired(now);
     }
 
     inline void EnsureFresh() {
-        if (count > 0) {
+        if (count > 0 && ((++checkCounter & kFreshMask) == 0u)) {
             DWORD now = GetTickCount();
-            if ((now - tickStampMs) >= kRefreshMs) {
-                count       = 0;
-                nextEvict   = 0;
-                lastHit     = 0;
-                tickStampMs = now;
-            }
+            lastNowMs = now;
+            EvictOneExpired(now);
         }
     }
 
@@ -101,16 +125,14 @@ struct Cache {
         const uintptr_t regEnd  = regBase + mbi.RegionSize;
         if (regEnd <= regBase) return false;
 
-        if (count == 0) {
-            tickStampMs = GetTickCount();
-        }
+        const DWORD stamp = lastNowMs ? lastNowMs : GetTickCount();
         int slot = 0;
         if (count < kCapacity) {
             slot = count++;
-            entries[slot] = RegionEntry{ regBase, regEnd, writable };
+            entries[slot] = RegionEntry{ regBase, regEnd, stamp, writable };
         } else {
             slot = nextEvict;
-            entries[slot] = RegionEntry{ regBase, regEnd, writable };
+            entries[slot] = RegionEntry{ regBase, regEnd, stamp, writable };
             nextEvict = (nextEvict + 1) % kCapacity;
         }
         lastHit = slot;

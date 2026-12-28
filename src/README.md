@@ -3,7 +3,7 @@
 <img width="1040" height="240" alt="1PEO_LOGO" src="https://github.com/user-attachments/assets/5b15a361-05c1-4149-b84e-ec62af88cf12" />
 
 
-![Version](https://img.shields.io/badge/Version-v1.55-blue)
+![Version](https://img.shields.io/badge/Version-v1.56-blue)
 ![Game](https://img.shields.io/badge/GTA%20VI-v1.0.2.1-orange)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey)
 ![Framework](https://img.shields.io/badge/Framework-VODKA%20%2B%20VISE%201.1.0%20%2F%20ViceHook-green)
@@ -41,24 +41,22 @@
 - **Cross-Mod Coordination (`ArrestCoordination.h`, `BlueCircleScanner.h`, `NpcWantedReport.h`, `WantedPersistCoord.h`)**: Coordinates arrest ownership across mods so officers never fight over the same suspect, shares a unified 2D police scanner radio hold across Police/Fire/EMS and blue-circle events, builds consistent `CCrimeReport` entries with ped/vehicle descriptions, and persists wanted NPCs at long distances (`2500m` cap).
 - **Automatic Language Detection (`GameLanguage.h`)**: Follows the in-game language automatically—Simplified and Traditional Chinese display Chinese UI/notifications; all other languages display English.
 
-### What's New in v1.55
+### What's New in v1.56
 
-- **VISE 1.1.0 Upgrade**: Updated the bundled framework prerequisite from older VISE builds to **VISE 1.1.0** on VodkaContinued.
-- **911 Emergency Call App Overhaul (`callVCPD` v7.3)**: Rebuilt as a standalone 3D phone app (`Emercall_icon.png`, red splash screen, `Space`/`Ctrl` controls) covering **Police**, **Fire** (4-seat MTL Pumper with official livery, full emergency lightbar/siren, and true road-graph `150m–230m` navigation-distance spawning/routing), and **EMS / Medical** (fixes corpse targeting by clearing stale injury flags and removes virtual anchors on arrival without air-kneeling). All three services are integrated into the 2D dispatch radio.
-- **Wanted Zone & Witnessing Overhaul (`NpcCrimeReport`, `PoliceAiFix`)**: Unlocked native dynamic wanted radius expansion with real last-known position centering, unified dual-ring spotted flashing style, initial spotted hold until first cop sighting, randomized witness delays (3–10s) and probability, real-damage melee filtering, and dedicated 360° auditory gunfire cop-witnessing (works inside patrol cars and across doorways).
-- **Pursuit Persistence, Armed No-Flee & Gang Hideout Fix (`PursuitDispatch` v1.32)**: Added `2500m` wanted NPC persistence, fixed armed on-foot NPC no-flee behavior using verified GTA VI combat/flee attributes, and protected preset/scripted law incidents from cop reassignment/quota boosts to eliminate infinite backup loops at gang hideouts.
-- **1–2 Star Arrest-Only Policy (`ArrestNPC` v2.0.5, `PursuitDispatch`, `NpcCrimeReport`)**: Restricted arrests strictly to 1–2 star suspects across all modules; 3+ star suspects now trigger lethal combat and abort in-progress pre-cuff attempts.
+- **Real-Fire-Only Dispatch (`callVCPD`)**: Removed synthetic fire-anchor spawning when no real fire is nearby; if no active fire can be marked, the Fire button turns gray with a 2.5s "No fire nearby / Try again later" notice before resetting.
+- **Non-Lethal 1-Star Enforcement & Medical Guard Polish (`ArrestNPC`)**: Fixed on-foot officers firing live rounds at 1-star unarmed suspects by refreshing non-lethal combat style on vehicle exit and enforcing a throttled Taser/unarmed firearm guard; added a natural `5–8s` ambulance dispatch delay for downed suspects and immediate guard release once the suspect is loaded, moved away, or recovers.
+- **Scan Stutter & Memory-Cache Optimization (`FastMem.h`, `NpcCrimeReport`, `PoliceAiFix`)**: Replaced `VirtualQuery` hotspots with amortized per-entry TTL `fast_mem` caching (`120s` TTL, max 1 eviction/tick), `120m` zero-native position pre-gating, and `PedMetaCache` across all 5 modules.
 
 ### Requirements
 
 - **Game**: GTA VI `v1.0.2.1`
 - **Loader & Framework**: **VODKA (VodkaContinued)** + **VISE 1.1.0 / ViceHook**
-  > The full release package (`PEO1.55_VISE.Ver.zip`) bundles all required framework files (`ViceHook.dll`, `vise_core.dll`, `xinput1_4.dll`, and `profiles`). A mod-only package (`PEO1.55_ModOnly.zip`) is also available if you already have VISE 1.1.0 installed.
+  > The full release package (`PEO1.56_VISE.Ver.zip`) bundles all required framework files (`ViceHook.dll`, `vise_core.dll`, `xinput1_4.dll`, and `profiles`).
 - **OS**: Windows 10 / 11 (64-bit). Compiled binaries depend strictly on standard Windows system DLLs (no extra runtime DLLs required).
 
 ### Installation (Release Package)
 
-1. Download and extract `PEO1.55_VISE.Ver.zip` (or `PEO1.55_ModOnly.zip` if VISE 1.1.0 is already installed).
+1. Download and extract `PEO1.56_VISE.Ver.zip`.
 2. *(Optional)* Back up your existing `VODKA\plugins\` directory if upgrading from an older version.
 3. Open the **`放入VODKA根目录`** folder inside the archive and copy all files and subfolders into your **VODKA root directory**, overwriting when prompted.
 4. Verify that `VODKA\plugins\` contains:
@@ -128,24 +126,22 @@ PoliceEcologyOptimize/
 - **跨模块协同（`ArrestCoordination.h`、`BlueCircleScanner.h`、`NpcWantedReport.h`、`WantedPersistCoord.h`）**：共享逮捕占用状态防止多模块争抢目标；跨模块统一维护警察/消防/医疗与蓝圈的 2D 调度电台语音；统一构造附带人物/车辆外貌特征的 `CCrimeReport`；统一维护通缉 NPC 的远距离保活（上限 `2500m`）。
 - **自动跟随游戏语言（`GameLanguage.h`）**：自动读取游戏当前语言设置——简体/繁体中文显示中文界面与提示，其余语言自动切换为英文。
 
-### v1.55 主要更新
+### v1.56 主要更新
 
-- **升级前置至 VISE 1.1.0**：完整发布包前置框架同步升级至 VodkaContinued + **VISE 1.1.0**。
-- **911 紧急呼叫应用重构（`callVCPD` v7.3）**：仅保留 3D 手机 App 模式（`Emercall_icon.png` 红色开屏无文字，`Space`/`Ctrl` 操作），内置**警察**、**消防**（4 座 MTL Pumper 官方涂装、完整警灯警笛、`150m~230m` 真实道路导航距离生成与寻路）与**医疗**（修复尸体无法标记问题，到场停稳清理虚拟锚点避免对着空气跪下）三项服务，并全部纳入 2D 调度电台。
-- **通缉圈与目击报警升级（`NpcCrimeReport`、`PoliceAiFix`）**：解锁原生动态通缉圈半径并同步真实最后目击位置；统一双环被目击闪烁样式并在首次被警目击前保持目击状态；新增 3~10 秒随机报警延迟与概率开关、近战实际伤害门槛，以及警察 360° 枪击听觉目击（车内与门口均可触发）。
-- **远距离保活、持械不逃跑与据点无限补警修复（`PursuitDispatch` v1.32）**：新增通缉 NPC `2500m` 远距离保活；基于已验证的 GTA VI 战斗/逃跑属性修复持械徒步 NPC 不逃跑；保护预设/脚本 `LAW` 警情不被偷警或异常提额，解决帮派据点无限补警问题。
-- **仅允许 1~2 星逮捕（`ArrestNPC` v2.0.5、`PursuitDispatch`、`NpcCrimeReport`）**：全模块统一严格限制仅对 1~2 星目标实施逮捕，3 星及以上强制禁止逮捕并切换致命交火（上铐前升至 3 星立即中止）。
+- **消防仅限真实火情调度（`callVCPD`）**：移除无火情时的虚拟火源锚点；若附近无真实火情可标记，App 内消防按钮变为灰底白字提示“附近无火情 / 请稍后再试”，2.5 秒后自动恢复正常。
+- **1 星徒手非致命压制修复与医疗看守优化（`ArrestNPC`）**：警员下车瞬间刷新非致命战斗风格并启用 500ms 节流电击枪/空手换装护栏，彻底修复 1 星无枪械目标被实弹击倒的问题；倒地看守的救护车调度延迟调整为更自然的 `5~8` 秒，并在目标被拉走、远离或恢复时立即释放看守警员。
+- **全模块扫描与内存缓存性能优化（`FastMem.h`、`NpcCrimeReport`、`PoliceAiFix`）**：以均摊式单条 TTL（120 秒、每 tick 最多淘汰 1 条）的 `fast_mem` 缓存替代 `VirtualQuery` 热点，配合 `120m` 零 Native 坐标预筛与 `PedMetaCache`，消除扫描卡顿。
 
 ### 前置需求
 
 - **游戏版本**：GTA VI `v1.0.2.1`
 - **加载器与框架**：**VODKA（VodkaContinued）** + **VISE 1.1.0 / ViceHook**
-  > 完整发布包（`PEO1.55_VISE.Ver.zip`）内**已完整附带**所需前置文件（`ViceHook.dll`、`vise_core.dll`、`xinput1_4.dll` 与 `profiles`）；若已自行安装 VISE 1.1.0，也可使用纯 Mod 包（`PEO1.55_ModOnly.zip`）。
+  > 完整发布包（`PEO1.56_VISE.Ver.zip`）内**已完整附带**所需前置文件（`ViceHook.dll`、`vise_core.dll`、`xinput1_4.dll` 与 `profiles`）。
 - **系统环境**：Windows 10 / 11（64 位）。编译产物仅依赖 Windows 系统自带 DLL，无需额外安装运行库。
 
 ### 安装方法（发布包）
 
-1. 下载并解压 `PEO1.55_VISE.Ver.zip`（如已安装 VISE 1.1.0，也可解压 `PEO1.55_ModOnly.zip`）。
+1. 下载并解压 `PEO1.56_VISE.Ver.zip`。
 2. *（可选）* 如曾安装旧版 PEO 或其他插件，建议先备份原有的 `VODKA\plugins\` 文件夹。
 3. 打开压缩包内的 **`放入VODKA根目录`** 文件夹，将其中的全部文件与子文件夹复制到你的 **VODKA 根目录**并选择覆盖。
 4. 确认 `VODKA\plugins\` 目录下包含以下文件：

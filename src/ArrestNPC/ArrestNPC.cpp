@@ -99,6 +99,7 @@ static constexpr uintptr_t RVA_CAPTURE_PED_DESC        = 0x04FD5630; // void(voi
 static constexpr uintptr_t RVA_CAPTURE_VEH_DESC        = 0x05BB3250; // void(void*, void*, int)
 static constexpr uintptr_t RVA_CRIME_REPORT_FIN        = 0x05CB85F0; // void(void*)
 static constexpr uintptr_t RVA_LAW_REPORT_CRIME        = 0x01DD72B0; // void(void*, void*)
+static constexpr uintptr_t RVA_GET_PED_INJURY_COMP     = 0x04DB7B80; // void*(uint32_t pedHandle)
 
 static constexpr int       MAX_SUSPECTS_PER_CRUISER    = 2; // Rear seats 1 & 2 ONLY; 3rd+ suspect calls another cruiser
 static constexpr int       TASK_ID_KNOCKED_OUT         = 0x7;         // CTaskKnockedOut
@@ -157,7 +158,9 @@ static constexpr uint64_t N_IS_PED_SHOOTING                    = 0x32F80E5ECB9E9
 static constexpr uint64_t N_IS_PED_ARMED                       = 0xF5C1568E3496F097ULL;
 static constexpr uint64_t N_GET_DEFAULT_UNARMED_WEAPON_HASH    = 0x12D191DEF700EF66ULL; // 0x144A82C80 -> 0x14213CCB0
 static constexpr uint64_t N_SET_CURRENT_PED_WEAPON             = 0xAB6883F352096D4DULL; // 0x144A8ECA0 -> 0x144AA2E50 (NULL-safe)
+static constexpr uint64_t N_HAS_PED_GOT_WEAPON                 = 0x770BD74372134FD0ULL; // h,u32,i32,b->b
 static constexpr uint32_t WEAPON_UNARMED_FALLBACK              = 0xA2719263u;
+static constexpr uint32_t WEAPON_TASER                         = 0xF591E1D5u; // weaponspec_special_stungun_default
 static constexpr uint64_t N_IS_PED_IN_COMBAT                   = 0x9959D871B7A60E03ULL;
 static constexpr uint64_t N_IS_PED_IN_MELEE_COMBAT             = 0xE152AEA6B1DF64D3ULL;
 static constexpr uint64_t N_GET_MELEE_TARGET_FOR_PED           = 0xED6802C6E75C1611ULL;
@@ -180,6 +183,10 @@ static constexpr uint64_t N_IS_LAW_INCIDENT_ACTIVE             = 0xEA75345552BFE
 static constexpr uint64_t N_SET_CAN_LAW_ARREST_PED             = 0x3F4D07D3293F5738ULL; // h,b->
 static constexpr uint64_t N_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS = 0x5B81B0768A340DF4ULL;
 static constexpr uint64_t N_DELETE_INCIDENT                    = 0x9551F511A302F0F2ULL;
+static constexpr uint64_t N_IS_INCIDENT_VALID                  = 0x2BEDDB95C60D4E45ULL;
+static constexpr uint64_t N_SET_INCIDENT_DISPATCH_ENABLED      = 0x37C62CA51CFFFBFFULL;
+static constexpr uint64_t N_CREATE_INCIDENT_WITH_PED           = 0x4E6568CC610F8304ULL;
+static constexpr uint64_t N_SET_ENTITY_HEALTH                  = 0x742054EA53D89812ULL;
 static constexpr uint64_t N_TASK_STAND_STILL                   = 0x126CE6A66E641EC1ULL;
 static constexpr uint64_t N_TASK_TURN_PED_TO_FACE_ENTITY       = 0xEEACAC53A52DC2BFULL;
 static constexpr uint64_t N_TASK_ACHIEVE_HEADING               = 0x6780E0C26C46C5C8ULL; // h,f32(rad),i32(ms)->
@@ -385,6 +392,10 @@ static FnCapturePedDesc       g_fnCapturePedDesc       = nullptr;
 static FnCaptureVehDesc       g_fnCaptureVehDesc       = nullptr;
 static FnCrimeReportFin       g_fnReportFin            = nullptr;
 static FnLawReportCrime       g_fnReportCrime          = nullptr;
+static FnSlotPtr              g_fnGetPedInjuryComp     = nullptr;
+using FnFindIncById = void* (*)(int32_t);
+static constexpr uintptr_t RVA_FIND_INCIDENT_BY_ID     = 0x01397390;
+static FnFindIncById          g_fnFindIncById          = nullptr;
 
 static HMODULE           g_hModule       = nullptr;
 static uintptr_t         g_gameBase      = 0;
@@ -836,6 +847,17 @@ static inline uint32_t Native_GetCurrentPedWeapon(const EntityRef& ped) {
     return static_cast<uint32_t>(outWeapon);
 }
 
+static inline bool Native_HasPedGotWeapon(const EntityRef& ped, uint32_t weaponHash) {
+    if (!ped.valid() || weaponHash == 0u || !IsNativeAvailable(N_HAS_PED_GOT_WEAPON)) return false;
+    vh::nativeInit(N_HAS_PED_GOT_WEAPON);
+    PushEntity(ped);
+    vh::nativePush64(static_cast<uint64_t>(weaponHash));
+    PushInt(0);
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r && (static_cast<uint32_t>(r[0]) != 0u);
+}
+
 static bool IsHoldingDeadlyMelee(const EntityRef& ped) {
     uint32_t w = Native_GetCurrentPedWeapon(ped);
     if (w == 0u) return false;
@@ -1191,7 +1213,45 @@ static inline void Native_DeleteIncident(int incidentId) {
     vh::nativeCall();
 }
 
-static void MakeVirtualAnchorStealth(const EntityRef& e) {
+static inline bool Native_IsIncidentValid(int32_t incId, int32_t includeEnded = 0) {
+    if (incId < 0) return false;
+    vh::nativeInit(N_IS_INCIDENT_VALID);
+    PushInt(incId);
+    PushInt(includeEnded);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline void Native_SetIncidentDispatchEnabled(int32_t incId, bool enable) {
+    if (incId < 0) return;
+    vh::nativeInit(N_SET_INCIDENT_DISPATCH_ENABLED);
+    PushInt(incId);
+    PushInt(enable ? 1 : 0);
+    vh::nativeCall();
+}
+
+static inline int32_t Native_CreateIncidentWithPed(const EntityRef& ped) {
+    if (!ped.valid()) return -1;
+    vh::nativeInit(N_CREATE_INCIDENT_WITH_PED);
+    PushEntity(ped);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int32_t>(r[0]) : -1;
+}
+
+static inline void Native_SetEntityHealth(const EntityRef& e, int32_t hp) {
+    if (!e.valid()) return;
+    vh::nativeInit(N_SET_ENTITY_HEALTH);
+    PushEntity(e);
+    PushInt(hp);
+    PushEntity(EntityRef{0, 0});
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static void MakeVirtualAnchorStealth(const EntityRef& e, bool invincible = true) {
     if (!e.valid() || !CallBoolE(N_DOES_ENTITY_EXIST, e)) return;
 
     vh::nativeInit(N_SET_ENTITY_AS_MISSION_ENTITY);
@@ -1224,10 +1284,12 @@ static void MakeVirtualAnchorStealth(const EntityRef& e) {
     vh::nativePush64(0ULL);
     vh::nativeCall();
 
-    vh::nativeInit(N_SET_ENTITY_INVINCIBLE);
-    PushEntity(e);
-    vh::nativePush64(1ULL);
-    vh::nativeCall();
+    if (invincible) {
+        vh::nativeInit(N_SET_ENTITY_INVINCIBLE);
+        PushEntity(e);
+        vh::nativePush64(1ULL);
+        vh::nativeCall();
+    }
 
     vh::nativeInit(N_FREEZE_ENTITY_POSITION);
     PushEntity(e);
@@ -1572,6 +1634,15 @@ struct RecentGunman {
     DWORD    lastSeenArmedMs = 0;
 };
 
+static constexpr int   MAX_RECENT_WANTED       = 32;
+static constexpr DWORD RECENT_WANTED_MEMORY_MS = 10000u; // catch NPCs whose wanted cleared ~96ms after tase
+
+struct RecentWantedEntry {
+    uint32_t handle       = 0;
+    DWORD    lastWantedMs = 0;
+    int      wantedLevel  = 0;
+};
+
 struct PedSnap {
     uintptr_t obj;
     uint32_t  handle;
@@ -1588,6 +1659,7 @@ struct PedSnap {
     bool      isCuffed;
     bool      incapacitated;
     bool      isDownedNonLethal;
+    bool      isStunnedOrKO;
 };
 
 struct StandoffEntry {
@@ -1597,13 +1669,44 @@ struct StandoffEntry {
     DWORD    lastSeenMs;
 };
 
-static PedSnap       g_peds[MAX_PEDS];
-static StandoffEntry g_standoffs[MAX_STANDOFFS];
-static HandledSuspect g_handledSuspects[MAX_HANDLED] = {};
-static int           g_handledCursor = 0;
-static RecentGunman  g_recentGunmen[MAX_RECENT_GUNMEN];
-static int           g_recentGunmanCursor = 0;
-static CopVehTrack   g_copVehTracks[MAX_COP_VEH_TRACK];
+static PedSnap           g_peds[MAX_PEDS];
+static StandoffEntry     g_standoffs[MAX_STANDOFFS];
+static HandledSuspect    g_handledSuspects[MAX_HANDLED] = {};
+static int               g_handledCursor = 0;
+static RecentGunman      g_recentGunmen[MAX_RECENT_GUNMEN];
+static int               g_recentGunmanCursor = 0;
+static RecentWantedEntry g_recentWanted[MAX_RECENT_WANTED];
+static int               g_recentWantedCursor = 0;
+static CopVehTrack       g_copVehTracks[MAX_COP_VEH_TRACK];
+
+static void RecordRecentWanted(uint32_t handle, int wantedLevel, DWORD nowMs) {
+    if (handle == 0) return;
+    for (int i = 0; i < MAX_RECENT_WANTED; ++i) {
+        if (g_recentWanted[i].handle == handle) {
+            g_recentWanted[i].lastWantedMs = nowMs;
+            if (wantedLevel > g_recentWanted[i].wantedLevel) g_recentWanted[i].wantedLevel = wantedLevel;
+            return;
+        }
+    }
+    g_recentWanted[g_recentWantedCursor].handle       = handle;
+    g_recentWanted[g_recentWantedCursor].lastWantedMs = nowMs;
+    g_recentWanted[g_recentWantedCursor].wantedLevel  = wantedLevel;
+    g_recentWantedCursor = (g_recentWantedCursor + 1) % MAX_RECENT_WANTED;
+}
+
+static bool IsRecentWanted(uint32_t handle, DWORD nowMs) {
+    if (handle == 0) return false;
+    for (int i = 0; i < MAX_RECENT_WANTED; ++i) {
+        if (g_recentWanted[i].handle == handle) {
+            if ((nowMs - g_recentWanted[i].lastWantedMs) <= RECENT_WANTED_MEMORY_MS) {
+                return true;
+            }
+            g_recentWanted[i] = RecentWantedEntry{};
+            return false;
+        }
+    }
+    return false;
+}
 
 static void RecordCopVehicle(uint32_t copHandle, const EntityRef& vehRef,
                              uint32_t vehHandle, int seat, DWORD nowMs) {
@@ -2010,6 +2113,54 @@ struct ArrestSession {
 
 static ArrestSession g_sessions[MAX_ARRESTS];
 
+// ============================================================================
+// Tased / Non-Lethally Downed Medical Guard Sessions
+// Clear wanted immediately, keep target naturally downed, assign 1-2 nearby
+// cops to stand beside & face target, mark native medical incident (callVCPD
+// style), and release guard cops naturally once ambulance completes treatment.
+// ============================================================================
+static constexpr int   MAX_MED_GUARDS            = 4;
+static constexpr int   MAX_GUARDS_PER_TARGET     = 2;
+static constexpr float MED_GUARD_COP_SEARCH_R    = 35.0f;
+static constexpr float MED_GUARD_STAND_DIST      = 2.2f;
+static constexpr float MED_GUARD_ARRIVED_DIST    = 2.9f;
+static constexpr float MED_GUARD_REPOS_DIST      = 4.5f;
+static constexpr DWORD MED_GUARD_MAX_DURATION_MS = 180000u;
+static constexpr DWORD MED_GUARD_INCIDENT_MIN_MS = 3000u;
+
+struct MedGuardCop {
+    EntityRef ref{};
+    uint32_t  handle     = 0;
+    bool      arrived    = false;
+    DWORD     lastTaskMs = 0;
+    DWORD     lastFaceMs = 0;
+};
+
+struct MedGuardSession {
+    bool        active             = false;
+    EntityRef   suspectRef{};
+    uint32_t    suspectHandle      = 0;
+    Vec3        initialSusPos{};
+    Vec3        lastSusPos{};
+    MedGuardCop guards[MAX_GUARDS_PER_TARGET];
+    int         guardCount         = 0;
+    int32_t     incidentId         = -1;
+    EntityRef   anchorRef{};
+    uint32_t    anchorHandle       = 0;
+    bool        usedAnchorFallback = false;
+    DWORD       anchorRemovedMs    = 0;
+    int         markRetries        = 0;
+    DWORD       lastMarkTryMs      = 0;
+    DWORD       lastAccelMs        = 0;
+    float       dispatchDelaySec   = 0.0f;
+    DWORD       recoveredSinceMs   = 0;
+    DWORD       startedMs          = 0;
+    DWORD       lastDiagLogMs      = 0;
+};
+
+static MedGuardSession g_medGuards[MAX_MED_GUARDS];
+static void AbortAllMedGuards(const char* reason);
+
 static void PublishCoordinationState() {
     uint32_t cops[ArrestCoord::MAX_COPS] = {};
     uint32_t suspects[ArrestCoord::MAX_SUSPECTS] = {};
@@ -2037,6 +2188,19 @@ static void PublishCoordinationState() {
         }
         if (s.suspectHandle != 0 && nSus < ArrestCoord::MAX_SUSPECTS) {
             suspects[nSus++] = s.suspectHandle;
+        }
+    }
+
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        const MedGuardSession& mg = g_medGuards[i];
+        if (!mg.active) continue;
+        for (int k = 0; k < mg.guardCount; ++k) {
+            if (mg.guards[k].handle != 0 && nCops < ArrestCoord::MAX_COPS) {
+                cops[nCops++] = mg.guards[k].handle;
+            }
+        }
+        if (mg.suspectHandle != 0 && nSus < ArrestCoord::MAX_SUSPECTS) {
+            suspects[nSus++] = mg.suspectHandle;
         }
     }
 
@@ -2069,6 +2233,22 @@ static bool IsEntityInAnySession(const EntityRef& ref, uint32_t handle,
             }
         }
     }
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        const MedGuardSession& mg = g_medGuards[i];
+        if (!mg.active) continue;
+        if (handle != 0) {
+            if (mg.suspectHandle == handle || mg.anchorHandle == handle) return true;
+            for (int k = 0; k < mg.guardCount; ++k) {
+                if (mg.guards[k].handle == handle) return true;
+            }
+        }
+        if (ref.valid()) {
+            if (mg.suspectRef == ref || mg.anchorRef == ref) return true;
+            for (int k = 0; k < mg.guardCount; ++k) {
+                if (mg.guards[k].ref == ref) return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -2086,6 +2266,9 @@ static int ActiveSessionCount() {
     int n = 0;
     for (int i = 0; i < MAX_ARRESTS; ++i) {
         if (g_sessions[i].active) ++n;
+    }
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        if (g_medGuards[i].active) ++n;
     }
     return n;
 }
@@ -2208,6 +2391,458 @@ static void AbortAllSessions(const char* reason) {
             ReleaseSessionCleanly(g_sessions[i], reason, false);
         }
     }
+    AbortAllMedGuards(reason);
+}
+
+static Vec3 ComputeMedGuardStandPos(const Vec3& susPos, const Vec3& copPos, int guardIdx, int guardCount) {
+    float dx = copPos.x - susPos.x;
+    float dy = copPos.y - susPos.y;
+    float len = sqrtf(dx * dx + dy * dy);
+    float baseAng = (len > 0.1f) ? atan2f(dy, dx) : 0.0f;
+    float ang = baseAng;
+    if (guardCount >= 2) {
+        ang = baseAng + ((guardIdx == 0) ? -0.60f : 0.60f); // ~34 deg offset on each side
+    }
+    return { susPos.x + cosf(ang) * MED_GUARD_STAND_DIST,
+             susPos.y + sinf(ang) * MED_GUARD_STAND_DIST,
+             susPos.z };
+}
+
+static void IssueGuardApproach(MedGuardCop& g, const EntityRef& susRef, const Vec3& susPos,
+                               int guardIdx, int guardCount, DWORD nowMs) {
+    if (!IsEntityAlivePed(g.ref)) return;
+    Vec3 cPos = Native_GetEntityCoords(g.ref);
+    float d = Dist(cPos, susPos);
+    if (d > 6.0f) {
+        Native_TaskGoToEntity(g.ref, susRef, 12000, MED_GUARD_STAND_DIST, 1.8f);
+    } else {
+        Vec3 standPos = ComputeMedGuardStandPos(susPos, cPos, guardIdx, guardCount);
+        Native_TaskGoStraightToCoord(g.ref, standPos, 1.35f, 10000, true, 0.5f, susRef);
+    }
+    g.lastTaskMs = nowMs;
+}
+
+static int AccelerateMedIncidentResponse(int32_t incId, float targetDelaySec) {
+    if (!g_buildVerified || !g_fnFindIncById || incId < 0) return 0;
+    if (targetDelaySec < 0.0f) targetDelaySec = 0.0f;
+    void* inc = g_fnFindIncById(incId);
+    uintptr_t p = reinterpret_cast<uintptr_t>(inc);
+    if (p <= 0x10000ULL) return 0;
+    uintptr_t resp = 0;
+    if (!SafeRead(p + 0x2AB8ULL, &resp) || resp <= 0x10000ULL) return 0;
+
+    int cappedCount = 0;
+    float maxTimer = 0.0f;
+    for (int k = 0; k < 14; ++k) {
+        uintptr_t arrPtr = 0;
+        uint16_t cnt = 0;
+        if (!SafeRead(resp + 0x10ULL + static_cast<uintptr_t>(k) * 0x10ULL, &arrPtr) || arrPtr <= 0x10000ULL) continue;
+        if (!SafeRead(resp + 0x18ULL + static_cast<uintptr_t>(k) * 0x10ULL, &cnt) || cnt == 0) continue;
+        if (cnt > 64) cnt = 64;
+        for (uint16_t i = 0; i < cnt; ++i) {
+            uintptr_t entry = arrPtr + static_cast<uintptr_t>(i) * 0x50ULL;
+            uint8_t active = 0;
+            float timer = 0.0f;
+            if (!SafeRead(entry + 0x44ULL, &active) || active != 1) continue;
+            if (!SafeRead(entry + 0x2CULL, &timer)) continue;
+            if (std::isfinite(timer) && timer > (targetDelaySec + 0.5f) && timer < 600.0f &&
+                fast_mem::IsWritable(entry + 0x2CULL, sizeof(float))) {
+                *reinterpret_cast<float*>(entry + 0x2CULL) = targetDelaySec;
+                ++cappedCount;
+                if (timer > maxTimer) maxTimer = timer;
+            }
+        }
+    }
+    if (cappedCount > 0) {
+        LogMsg("[MED-GUARD] Capped medical dispatch delay (incId=%d capped=%d %.1fs->%.1fs)",
+               incId, cappedCount, maxTimer, targetDelaySec);
+    }
+    return cappedCount;
+}
+
+static uint16_t ReadIncidentUnitCount(int32_t incId) {
+    if (!g_buildVerified || !g_fnFindIncById || incId < 0) return 0;
+    void* inc = g_fnFindIncById(incId);
+    uintptr_t p = reinterpret_cast<uintptr_t>(inc);
+    if (p <= 0x10000ULL) return 0;
+    uint16_t numUnits = 0;
+    SafeRead(p + 0x20ULL, &numUnits);
+    return numUnits;
+}
+
+static bool TryMarkMedicalIncident(MedGuardSession& mg, DWORD nowMs) {
+    if (mg.incidentId >= 0) return true;
+    mg.lastMarkTryMs = nowMs;
+    ++mg.markRetries;
+
+    // Primary path (exact callVCPD::DispatchMedical method): mark downed target directly
+    int32_t incId = Native_CreateIncidentWithPed(mg.suspectRef);
+    if (incId < 0 && g_fnGetPedInjuryComp && mg.suspectHandle != 0) {
+        void* injComp = g_fnGetPedInjuryComp(mg.suspectHandle);
+        uintptr_t compAddr = reinterpret_cast<uintptr_t>(injComp);
+        if (compAddr > 0x10000ULL) {
+            uint8_t fl16 = 0;
+            if (SafeRead(compAddr + 0x16ULL, &fl16) && (fl16 & 0x10u) != 0 &&
+                fast_mem::IsWritable(compAddr + 0x16ULL, sizeof(uint8_t))) {
+                *reinterpret_cast<uint8_t*>(compAddr + 0x16ULL) = static_cast<uint8_t>(fl16 & ~0x10u);
+                incId = Native_CreateIncidentWithPed(mg.suspectRef);
+                LogMsg("[MED-GUARD] Cleared stale injury flag 0x10 on sus=0x%X -> incId=%d",
+                       mg.suspectHandle, incId);
+            }
+        }
+    }
+    if (incId >= 0) {
+        if (mg.dispatchDelaySec <= 0.0f) {
+            mg.dispatchDelaySec = 5.0f + static_cast<float>((nowMs ^ mg.suspectHandle) % 31u) * 0.1f;
+        }
+        Native_SetIncidentDispatchEnabled(incId, true);
+        AccelerateMedIncidentResponse(incId, mg.dispatchDelaySec);
+        mg.incidentId = incId;
+        mg.lastAccelMs = nowMs;
+        mg.usedAnchorFallback = false;
+        LogMsg("[MED-GUARD] Marked downed target=0x%X as native medical incident incId=%d (try=%d)",
+               mg.suspectHandle, incId, mg.markRetries);
+        return true;
+    }
+
+    if (mg.markRetries < 3) {
+        LogMsg("[MED-GUARD] CreateIncidentWithPed rejected sus=0x%X (try=%d/3) — will retry",
+               mg.suspectHandle, mg.markRetries);
+        return false;
+    }
+
+    // Fallback path (same as callVCPD::DispatchMedical buried underground dead stealth anchor)
+    uint64_t anchorModelKey = CallU64E(N_GET_ENTITY_MODEL, mg.suspectRef);
+    if (anchorModelKey == 0ULL && mg.guardCount > 0) {
+        anchorModelKey = CallU64E(N_GET_ENTITY_MODEL, mg.guards[0].ref);
+    }
+    if (anchorModelKey == 0ULL) {
+        LogMsg("[MED-GUARD] Anchor fallback failed: no model key for sus=0x%X", mg.suspectHandle);
+        return false;
+    }
+    Vec3 anchorPos = mg.lastSusPos;
+    float targetZ = anchorPos.z - 2.0f;
+    if (anchorPos.z >= 2.5f && targetZ < 0.5f) targetZ = 0.5f;
+    anchorPos.z = targetZ;
+    alignas(16) float pos4[4] = { anchorPos.x, anchorPos.y, anchorPos.z, 0.0f };
+    EntityRef aRef{0, 0};
+    if (!vh::spawnPed || !vh::spawnPed(anchorModelKey, pos4, 0.0f, &aRef) ||
+        !CallBoolE(N_DOES_ENTITY_EXIST, aRef)) {
+        LogMsg("[MED-GUARD] Anchor fallback spawnPed failed for sus=0x%X", mg.suspectHandle);
+        return false;
+    }
+    Native_SetEntityHealth(aRef, 0);
+    vh::scriptWait(50);
+    if (g_shutdown.load(std::memory_order_acquire) || !CallBoolE(N_DOES_ENTITY_EXIST, aRef)) {
+        DestroyVirtualAnchor(aRef);
+        return false;
+    }
+    MakeVirtualAnchorStealth(aRef, false);
+    incId = Native_CreateIncidentWithPed(aRef);
+    if (incId < 0) {
+        vh::scriptWait(100);
+        incId = Native_CreateIncidentWithPed(aRef);
+    }
+    if (incId >= 0) {
+        if (mg.dispatchDelaySec <= 0.0f) {
+            mg.dispatchDelaySec = 5.0f + static_cast<float>((nowMs ^ mg.suspectHandle) % 31u) * 0.1f;
+        }
+        Native_SetIncidentDispatchEnabled(incId, true);
+        AccelerateMedIncidentResponse(incId, mg.dispatchDelaySec);
+        mg.incidentId = incId;
+        mg.lastAccelMs = nowMs;
+        mg.anchorRef = aRef;
+        mg.anchorHandle = ResolveEntityHandle(aRef);
+        mg.usedAnchorFallback = true;
+        LogMsg("[MED-GUARD] Direct medical mark rejected 3x; created buried underground anchor medical incident incId=%d anchor=0x%X for sus=0x%X",
+               incId, mg.anchorHandle, mg.suspectHandle);
+        return true;
+    }
+    DestroyVirtualAnchor(aRef);
+    LogMsg("[MED-GUARD] Buried anchor medical incident also failed for sus=0x%X", mg.suspectHandle);
+    return false;
+}
+
+static void ReleaseMedGuardCleanly(MedGuardSession& mg, const char* reason, bool deleteIncident = false) {
+    if (!mg.active) return;
+    LogMsg("[MED-GUARD] Ending sus=0x%X incId=%d guards=%d reason=%s",
+           mg.suspectHandle, mg.incidentId, mg.guardCount, reason ? reason : "done");
+
+    if (mg.anchorRef.valid()) {
+        DestroyVirtualAnchor(mg.anchorRef);
+        mg.anchorHandle = 0;
+    }
+    if (deleteIncident && mg.incidentId >= 0 && Native_IsIncidentValid(mg.incidentId, 0)) {
+        Native_DeleteIncident(mg.incidentId);
+    }
+    for (int k = 0; k < mg.guardCount; ++k) {
+        if (IsEntityAlivePed(mg.guards[k].ref)) {
+            ReleaseCopToFootPatrol(mg.guards[k].ref);
+        }
+    }
+    if (mg.suspectHandle != 0) {
+        MarkSuspectHandled(mg.suspectHandle, GetTickCount(), true);
+    }
+    mg = MedGuardSession{};
+    PublishCoordinationState();
+}
+
+static void AbortAllMedGuards(const char* reason) {
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        if (g_medGuards[i].active) {
+            ReleaseMedGuardCleanly(g_medGuards[i], reason, g_medGuards[i].usedAnchorFallback);
+        }
+    }
+}
+
+static bool StartMedGuardForSuspect(const EntityRef& susRef, uint32_t susHandle, const Vec3& susPos,
+                                    int pedCount, DWORD nowMs,
+                                    const EntityRef* preferredCopRef = nullptr, uint32_t preferredCopHandle = 0) {
+    if (!susRef.valid() || susHandle == 0) return false;
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        if (g_medGuards[i].active && g_medGuards[i].suspectHandle == susHandle) return false;
+    }
+    MedGuardSession* freeSlot = nullptr;
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        if (!g_medGuards[i].active) { freeSlot = &g_medGuards[i]; break; }
+    }
+    if (!freeSlot) return false;
+
+    // Select 1-2 closest available on-foot cops within MED_GUARD_COP_SEARCH_R
+    struct GuardCand { EntityRef ref; uint32_t handle; float d2; };
+    GuardCand picked[MAX_GUARDS_PER_TARGET] = {};
+    int pickCount = 0;
+
+    if (preferredCopRef && preferredCopRef->valid() && preferredCopHandle != 0 && IsEntityAlivePed(*preferredCopRef)) {
+        picked[pickCount++] = { *preferredCopRef, preferredCopHandle, 0.0f };
+    }
+
+    const float maxR2 = MED_GUARD_COP_SEARCH_R * MED_GUARD_COP_SEARCH_R;
+    while (pickCount < MAX_GUARDS_PER_TARGET) {
+        int bestIdx = -1;
+        float bestD2 = maxR2;
+        for (int ci = 0; ci < pedCount; ++ci) {
+            const PedSnap& c = g_peds[ci];
+            if (!c.isCop || c.inVehicle || c.handle == 0) continue;
+            if (IsEntityInAnySession(c.ref, c.handle)) continue;
+            bool alreadyPicked = false;
+            for (int k = 0; k < pickCount; ++k) {
+                if (picked[k].handle == c.handle) { alreadyPicked = true; break; }
+            }
+            if (alreadyPicked) continue;
+            float d2 = DistSq(c.pos, susPos);
+            if (d2 < bestD2 && fabsf(c.pos.z - susPos.z) <= 5.0f) {
+                bestD2 = d2;
+                bestIdx = ci;
+            }
+        }
+        if (bestIdx < 0) break;
+        picked[pickCount++] = { g_peds[bestIdx].ref, g_peds[bestIdx].handle, bestD2 };
+    }
+
+    // Always clear wanted & hostility immediately on tased/downed suspect; leave downed state untouched
+    ClearSuspectWantedAndHostility(susRef);
+
+    if (pickCount == 0) {
+        LogMsg("[MED-GUARD] Tased/downed sus=0x%X wanted cleared; no available on-foot cop within %.0fm yet",
+               susHandle, MED_GUARD_COP_SEARCH_R);
+        return false;
+    }
+
+    *freeSlot = MedGuardSession{};
+    freeSlot->active        = true;
+    freeSlot->suspectRef    = susRef;
+    freeSlot->suspectHandle = susHandle;
+    freeSlot->initialSusPos = susPos;
+    freeSlot->lastSusPos    = susPos;
+    freeSlot->guardCount    = pickCount;
+    freeSlot->startedMs     = nowMs;
+    freeSlot->lastDiagLogMs = nowMs;
+
+    for (int k = 0; k < pickCount; ++k) {
+        freeSlot->guards[k].ref    = picked[k].ref;
+        freeSlot->guards[k].handle = picked[k].handle;
+        HolsterCopToUnarmed(picked[k].ref);
+        Native_ClearPedTasks(picked[k].ref, true);
+        Native_SetBlockingNonTempEvents(picked[k].ref, true);
+        Native_SetPedKeepTask(picked[k].ref, true);
+        IssueGuardApproach(freeSlot->guards[k], susRef, susPos, k, pickCount, nowMs);
+    }
+    PublishCoordinationState();
+
+    LogMsg("[MED-GUARD] Started for tased/downed sus=0x%X (wantedCleared=1, guards=%d: cop0=0x%X cop1=0x%X)",
+           susHandle, pickCount,
+           pickCount > 0 ? freeSlot->guards[0].handle : 0u,
+           pickCount > 1 ? freeSlot->guards[1].handle : 0u);
+
+    TryMarkMedicalIncident(*freeSlot, nowMs);
+    return true;
+}
+
+static void TickMedGuards(const Vec3& playerPos, int pedCount, DWORD nowMs) {
+    for (int i = 0; i < MAX_MED_GUARDS; ++i) {
+        MedGuardSession& mg = g_medGuards[i];
+        if (!mg.active) continue;
+
+        const DWORD elapsed = nowMs - mg.startedMs;
+        if (!CallBoolE(N_DOES_ENTITY_EXIST, mg.suspectRef)) {
+            ReleaseMedGuardCleanly(mg, "suspect_despawned", mg.usedAnchorFallback);
+            continue;
+        }
+        mg.lastSusPos = Native_GetEntityCoords(mg.suspectRef);
+
+        if (Dist(mg.lastSusPos, playerPos) > 120.0f || elapsed >= MED_GUARD_MAX_DURATION_MS) {
+            ReleaseMedGuardCleanly(mg, "timeout_or_far", true);
+            continue;
+        }
+
+        // Target loaded into ambulance (or any vehicle) -> medical transport underway, release guards naturally.
+        const bool susInVeh = CallBoolEI(N_IS_PED_IN_ANY_VEHICLE, mg.suspectRef, 0);
+        if (susInVeh) {
+            ReleaseMedGuardCleanly(mg, "suspect_loaded_in_vehicle", true);
+            continue;
+        }
+
+        // Target moved >8m away from original downed spot (carried/revived & walked away).
+        const float distFromOrigin = Dist(mg.lastSusPos, mg.initialSusPos);
+        if (elapsed >= 3000u && distFromOrigin > 8.0f) {
+            ReleaseMedGuardCleanly(mg, "suspect_moved_away", true);
+            continue;
+        }
+
+        // Target revived / stood back up on their own and remained upright for 2s.
+        const bool susStillDowned = !IsEntityAlivePed(mg.suspectRef) ||
+                                    CallBoolE(N_IS_PED_RAGDOLL, mg.suspectRef) ||
+                                    CallBoolE(N_IS_PED_BEING_STUNNED, mg.suspectRef) ||
+                                    CallBoolE(N_WAS_PED_KNOCKED_OUT, mg.suspectRef);
+        if (elapsed >= 6000u && !susStillDowned) {
+            if (mg.recoveredSinceMs == 0) mg.recoveredSinceMs = nowMs;
+            if ((nowMs - mg.recoveredSinceMs) >= 2000u) {
+                ReleaseMedGuardCleanly(mg, "suspect_recovered", true);
+                continue;
+            }
+        } else {
+            mg.recoveredSinceMs = 0;
+        }
+
+        if (mg.usedAnchorFallback && mg.anchorRef.valid() && CallBoolE(N_DOES_ENTITY_EXIST, mg.anchorRef)) {
+            MakeVirtualAnchorStealth(mg.anchorRef, false);
+            // If a non-cop paramedic arrives on foot near the downed target, remove buried fallback anchor
+            if (elapsed >= 12000u && mg.anchorRemovedMs == 0) {
+                for (int pi = 0; pi < pedCount; ++pi) {
+                    const PedSnap& p = g_peds[pi];
+                    if (p.isCop || p.inVehicle || p.handle == mg.suspectHandle || p.handle == mg.anchorHandle) continue;
+                    if (DistSq(p.pos, mg.lastSusPos) <= 6.0f * 6.0f) {
+                        DestroyVirtualAnchor(mg.anchorRef);
+                        mg.anchorHandle = 0;
+                        mg.anchorRemovedMs = nowMs;
+                        LogMsg("[MED-GUARD] Responder arrived near sus=0x%X -> removed buried fallback anchor", mg.suspectHandle);
+                        break;
+                    }
+                }
+            }
+        }
+        if (mg.anchorRemovedMs != 0 && (nowMs - mg.anchorRemovedMs) >= 8000u) {
+            ReleaseMedGuardCleanly(mg, "fallback_medical_completed", true);
+            continue;
+        }
+
+        if (mg.incidentId < 0) {
+            if (mg.markRetries < 3 && (nowMs - mg.lastMarkTryMs) >= 500u) {
+                TryMarkMedicalIncident(mg, nowMs);
+            } else if (mg.markRetries >= 3 && elapsed >= 15000u) {
+                ReleaseMedGuardCleanly(mg, "medical_mark_failed", false);
+                continue;
+            }
+        } else {
+            if ((nowMs - mg.lastAccelMs) >= 1000u) {
+                const uint16_t units = ReadIncidentUnitCount(mg.incidentId);
+                if (elapsed <= 20000u || units == 0) {
+                    const float capSec = (mg.dispatchDelaySec > 0.0f) ? mg.dispatchDelaySec : 6.5f;
+                    AccelerateMedIncidentResponse(mg.incidentId, capSec);
+                }
+                mg.lastAccelMs = nowMs;
+            }
+            if (elapsed >= MED_GUARD_INCIDENT_MIN_MS && !Native_IsIncidentValid(mg.incidentId, 0)) {
+                ReleaseMedGuardCleanly(mg, "medical_incident_completed", false);
+                continue;
+            }
+        }
+
+        int aliveGuards = 0;
+        for (int k = 0; k < mg.guardCount; ++k) {
+            MedGuardCop& g = mg.guards[k];
+            if (!IsEntityAlivePed(g.ref)) continue;
+            ++aliveGuards;
+            Vec3 cPos = Native_GetEntityCoords(g.ref);
+            float d = Dist(cPos, mg.lastSusPos);
+            if (!g.arrived) {
+                if (d <= MED_GUARD_ARRIVED_DIST) {
+                    g.arrived = true;
+                    Native_ClearPedTasks(g.ref, false);
+                    Native_TaskTurnToFaceEntity(g.ref, mg.suspectRef, 4000);
+                    g.lastFaceMs = nowMs;
+                    LogMsg("[MED-GUARD] Guard cop=0x%X arrived beside sus=0x%X (dist=%.2fm) -> standing watch",
+                           g.handle, mg.suspectHandle, d);
+                } else if ((nowMs - g.lastTaskMs) >= 2500u) {
+                    IssueGuardApproach(g, mg.suspectRef, mg.lastSusPos, k, mg.guardCount, nowMs);
+                }
+            } else {
+                if (d > MED_GUARD_REPOS_DIST) {
+                    g.arrived = false;
+                    IssueGuardApproach(g, mg.suspectRef, mg.lastSusPos, k, mg.guardCount, nowMs);
+                } else if ((nowMs - g.lastFaceMs) >= 3500u) {
+                    Native_TaskTurnToFaceEntity(g.ref, mg.suspectRef, 4000);
+                    g.lastFaceMs = nowMs;
+                }
+            }
+        }
+        if (aliveGuards == 0) {
+            ReleaseMedGuardCleanly(mg, "guards_lost", mg.usedAnchorFallback);
+            continue;
+        }
+        if ((nowMs - mg.lastDiagLogMs) >= 10000u) {
+            mg.lastDiagLogMs = nowMs;
+            LogMsg("[MED-GUARD-TICK] sus=0x%X incId=%d valid=%d units=%u dist0=%.1fm downed=%d guardsAlive=%d elapsed=%lums",
+                   mg.suspectHandle, mg.incidentId,
+                   (mg.incidentId >= 0 && Native_IsIncidentValid(mg.incidentId, 0)) ? 1 : 0,
+                   static_cast<unsigned>(ReadIncidentUnitCount(mg.incidentId)),
+                   distFromOrigin, susStillDowned ? 1 : 0,
+                   aliveGuards, static_cast<unsigned long>(elapsed));
+        }
+    }
+}
+
+static bool TryStartNewMedGuard(int pedCount, DWORD nowMs) {
+    bool startedAny = false;
+    for (int si = 0; si < pedCount; ++si) {
+        const PedSnap& sus = g_peds[si];
+        if (sus.isCop || sus.inVehicle || sus.isCuffed || sus.incapacitated) continue;
+        if (!sus.isDownedNonLethal) continue;
+        if (WasSuspectHandled(sus.handle, nowMs)) continue;
+        if (IsEntityInAnySession(sus.ref, sus.handle)) continue;
+        if (!sus.isAnyWanted && !IsRecentWanted(sus.handle, nowMs)) continue;
+
+        // Confirm tased/KO'd or ragdolled by cop
+        bool qualify = sus.isStunnedOrKO;
+        if (!qualify) {
+            for (int ci = 0; ci < pedCount; ++ci) {
+                const PedSnap& c = g_peds[ci];
+                if (!c.isCop) continue;
+                if (DistSq(c.pos, sus.pos) <= 25.0f * 25.0f &&
+                    Native_HasEntityBeenDamagedByEntity(sus.ref, c.ref)) {
+                    qualify = true;
+                    break;
+                }
+            }
+        }
+        if (!qualify) continue;
+
+        if (StartMedGuardForSuspect(sus.ref, sus.handle, sus.pos, pedCount, nowMs)) {
+            startedAny = true;
+        }
+    }
+    return startedAny;
 }
 
 // ============================================================================
@@ -2830,13 +3465,14 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         const bool hasC4A = (g_fnHasC4A && g_fnHasC4A(handle) != 0);
         if (isScriptPed && !isOwnTestPed && !hasC4A) continue;
 
-        // Fast ECS pre-filter: skip innocent non-cop civilians without C4A and not in any arrest session
-        // before calling BuildRef and per-ped Natives.
+        // Fast ECS pre-filter: skip innocent non-cop civilians without C4A and not in any active session
+        // or recent-wanted grace window before calling BuildRef and per-ped Natives.
         bool preCop = false;
         if (g_fnGetLawComp && g_fnIsPedACop && g_fnHasC4A) {
             void* lc = g_fnGetLawComp(handle);
             preCop = lc && g_fnIsPedACop(lc, 0);
-            if (!preCop && !hasC4A && !IsEntityInAnySession(EntityRef{0, 0}, handle)) {
+            if (!preCop && !hasC4A && !IsEntityInAnySession(EntityRef{0, 0}, handle) &&
+                !IsRecentWanted(handle, nowMs)) {
                 continue;
             }
         }
@@ -2856,7 +3492,10 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         if (!isCop && !CallBoolE(N_IS_PED_HUMAN, ref)) continue;
 
         bool inVeh = Native_IsPedInAnyVehicle(ref, false);
-        if (isCop && inVeh) {
+        static DWORD s_lastWantedOrSessionMs = 0;
+        const bool needCopVehScan = (ActiveSessionCount() > 0) ||
+                                    (s_lastWantedOrSessionMs != 0 && (nowMs - s_lastWantedOrSessionMs) <= 5000u);
+        if (isCop && inVeh && needCopVehScan) {
             EntityRef vRef = Native_GetVehiclePedIsIn(ref, false);
             if (IsPoliceCruiser4Door(vRef, false)) {
                 int seat = -2;
@@ -2877,6 +3516,7 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         bool cuffed = false;
         bool incapacitated = false;
         bool downedNonLethal = false;
+        bool stunnedOrKO = false;
         if (!isCop) {
             armedGun = CallBoolEI(N_IS_PED_ARMED, ref, 4);
             if (armedGun || shooting) {
@@ -2885,15 +3525,23 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
             cuffed = CallBoolE(N_IS_PED_CUFFED, ref);
             bool lethallyDown = IsPedLethallyDown(ref, handle);
             incapacitated = lethallyDown;
-            if (!inVeh && !cuffed && !lethallyDown) {
-                deadlyMelee = IsHoldingDeadlyMelee(ref);
-                downedNonLethal = CallBoolE(N_IS_PED_RAGDOLL, ref) ||
-                                  CallBoolE(N_WAS_PED_KNOCKED_OUT, ref) ||
-                                  CallBoolEI(N_IS_PED_BEING_STUNNED, ref, 0) ||
+            if (!inVeh && !lethallyDown) {
+                if (!cuffed) {
+                    deadlyMelee = IsHoldingDeadlyMelee(ref);
+                    bool isRag  = CallBoolE(N_IS_PED_RAGDOLL, ref);
+                    bool isKO   = CallBoolE(N_WAS_PED_KNOCKED_OUT, ref) ||
                                   CallBoolEI(N_GET_IS_TASK_ACTIVE, ref, TASK_ID_KNOCKED_OUT);
+                    bool isStun = CallBoolEI(N_IS_PED_BEING_STUNNED, ref, 0);
+                    stunnedOrKO     = isStun || isKO;
+                    downedNonLethal = isRag || stunnedOrKO;
+                }
                 wantedLevel = CallIntE(N_GET_PLAYER_WANTED_LEVEL, ref);
                 isAnyWanted = (wantedLevel > 0) ||
                               Native_IsLawIncidentActive(ref);
+                if (isAnyWanted) {
+                    s_lastWantedOrSessionMs = nowMs;
+                    if (!cuffed) RecordRecentWanted(handle, wantedLevel, nowMs);
+                }
             }
             const bool arrestableStars = (wantedLevel >= 1 && wantedLevel <= 2);
             wantedOrInc = isAnyWanted && arrestableStars && !armedGun && !shooting && !deadlyMelee;
@@ -2915,6 +3563,7 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         p.isCuffed            = cuffed;
         p.incapacitated       = incapacitated;
         p.isDownedNonLethal   = downedNonLethal;
+        p.isStunnedOrKO       = stunnedOrKO;
     }
     return found;
 }
@@ -3211,14 +3860,29 @@ static void TickSessions(const EntityRef& playerRef, const Vec3& playerPos, int 
                        s.approachFallbackIssued ? 1 : 0);
             }
 
-            // Non-lethal tased/knocked-down suspect: walk up close, trigger native get-up animation,
-            // wait until standing & mobile, then run normal Task 0x89 arrest flow.
-            if (!s.nativeArrestDispatched && !s.pendingWakeUp && s.wakeUpIssuedMs == 0 && !s.wakeUpComplete &&
-                s.cuffBeatStartMs == 0 && IsPedNonLethalDown(s.suspectRef, s.suspectHandle)) {
-                s.pendingWakeUp = true;
-                s.arrestSpacingStartMs = 0;
-                s.closeInArrestSinceMs = 0;
-                LogMsg("[WAKE] Suspect=0x%X downed non-lethally during arrest (dist=%.2fm) -> cop will walk up and trigger native get-up", s.suspectHandle, d);
+            // Non-lethal tased/knocked-down suspect: clear wanted, keep naturally downed (no get-up),
+            // hand off to MedGuard (1-2 guard cops + native medical incident).
+            if (!s.nativeArrestDispatched && s.cuffBeatStartMs == 0 &&
+                IsPedNonLethalDown(s.suspectRef, s.suspectHandle)) {
+                EntityRef handSusRef = s.suspectRef;
+                uint32_t  handSusH   = s.suspectHandle;
+                EntityRef handCopRef = s.copRef;
+                uint32_t  handCopH   = s.copHandle;
+                CleanupDispatchAnchor(s);
+                if (s.ownCarPartnerRef.valid() && IsEntityAlivePed(s.ownCarPartnerRef)) {
+                    ReleaseCopToFootPatrol(s.ownCarPartnerRef);
+                }
+                if (s.suspectTempInvincible && CallBoolE(N_DOES_ENTITY_EXIST, s.suspectRef)) {
+                    Native_SetEntityInvincible(s.suspectRef, false);
+                }
+                s = ArrestSession{};
+                PublishCoordinationState();
+                LogMsg("[MED-GUARD] Suspect=0x%X downed non-lethally during arrest (dist=%.2fm) -> handing off to medical guard",
+                       handSusH, d);
+                if (!StartMedGuardForSuspect(handSusRef, handSusH, suspectPos, pedCount, nowMs, &handCopRef, handCopH)) {
+                    ReleaseCopToFootPatrol(handCopRef);
+                }
+                break;
             }
 
             if (s.pendingWakeUp) {
@@ -4331,8 +4995,9 @@ static bool TryStartNewArrest(int pedCount, DWORD nowMs) {
             continue;
         }
         if (!p.inVehicle && !p.isDeadlyMelee && !p.isCuffed && !p.incapacitated &&
+            !p.isDownedNonLethal &&
             p.wantedLevel >= 1 && p.wantedLevel <= 2 &&
-            (!g_cfg.nativeTaskArrestMode || p.isDownedNonLethal)) {
+            !g_cfg.nativeTaskArrestMode) {
             anyEligibleSuspect = true;
         }
     }
@@ -4350,14 +5015,12 @@ static bool TryStartNewArrest(int pedCount, DWORD nowMs) {
         for (int si = 0; si < pedCount; ++si) {
             const PedSnap& sus = g_peds[si];
             if (sus.isCop || sus.inVehicle || sus.isArmedGun || sus.isDeadlyMelee || sus.isShooting ||
-                sus.isCuffed || sus.incapacitated) continue;
+                sus.isCuffed || sus.incapacitated || sus.isDownedNonLethal) continue;
             if (sus.wantedLevel < 1 || sus.wantedLevel > 2) continue;
             if (IsRecentGunman(sus.handle, nowMs)) continue;
             if (WasSuspectHandled(sus.handle, nowMs)) continue;
             if (IsEntityInAnySession(sus.ref, sus.handle)) continue;
-            // In native TASK_ARREST_PED mode, let native arrest handle standing suspects;
-            // keep ArrestNPC's wake-up + arrest pipeline active for non-lethally downed suspects.
-            if (g_cfg.nativeTaskArrestMode && !sus.isDownedNonLethal) continue;
+            if (g_cfg.nativeTaskArrestMode) continue;
 
             float d2 = DistSq(cop.pos, sus.pos);
             // Only expand to 12m taser-chase radius for wanted/incident downed suspects;
@@ -4487,10 +5150,15 @@ struct WantedCombatTrack {
 };
 struct CopCombatStyleTrack {
     EntityRef copRef{};
-    uint32_t  copHandle     = 0;
-    uint32_t  susHandle     = 0;
-    DWORD     appliedMs     = 0;
-    DWORD     lastRefreshMs = 0;
+    uint32_t  copHandle          = 0;
+    uint32_t  susHandle          = 0;
+    DWORD     appliedMs          = 0;
+    DWORD     lastRefreshMs      = 0;
+    DWORD     lastStyleReapplyMs = 0;
+    DWORD     lastWeaponCheckMs  = 0;
+    DWORD     lastDisarmLogMs    = 0;
+    bool      lastInVehicle      = false;
+    int8_t    hasTaser           = -1; // -1=unknown, 0=no, 1=yes (cached once per cop)
 };
 struct CopStyleCooldown {
     uint32_t copHandle = 0;
@@ -4650,31 +5318,92 @@ static void PruneCopCombatStyles(int pedCount, bool anyLethalActive, bool player
     }
 }
 
-static void ApplyCopNonLethalStyle(const PedSnap& cop, const PedSnap& sus, DWORD nowMs) {
-    for (int i = 0; i < g_copStyleCount; ++i) {
-        if (g_copStyleTracks[i].copHandle == cop.handle) {
-            g_copStyleTracks[i].susHandle     = sus.handle;
-            g_copStyleTracks[i].lastRefreshMs = nowMs;
-            return;
-        }
-    }
-    if (IsCopInStyleCooldown(cop.handle, nowMs)) return;
-    if (g_copStyleCount >= MAX_COP_STYLE_TRACK) return;
-    if (!IsNativeAvailable(N_SET_PED_COMBAT_STYLE)) return;
-
-    Native_SetPedCombatStyle(cop.ref, HASH_COMBAT_STYLE_NONLETHAL, 2, -1.0f);
+static inline void PushCopNonLethalStyleNatives(const EntityRef& copRef) {
+    Native_SetPedCombatStyle(copRef, HASH_COMBAT_STYLE_NONLETHAL, 2, -1.0f);
     if (IsNativeAvailable(N_SET_PED_COMBAT_STYLE_MOD)) {
         for (int i = 0; i < 2; ++i) {
-            Native_SetPedCombatStyleMod(cop.ref, HASH_COMBAT_STYLE_MODS[i], -1.0f);
+            Native_SetPedCombatStyleMod(copRef, HASH_COMBAT_STYLE_MODS[i], -1.0f);
         }
     }
-    CopCombatStyleTrack& t = g_copStyleTracks[g_copStyleCount++];
-    t.copRef        = cop.ref;
-    t.copHandle     = cop.handle;
-    t.susHandle     = sus.handle;
-    t.appliedMs     = nowMs;
-    t.lastRefreshMs = nowMs;
-    LogMsg("[NONLETHAL-STYLE] Applied to cop=0x%X for sus=0x%X", cop.handle, sus.handle);
+}
+
+static void ApplyCopNonLethalStyle(const PedSnap& cop, const PedSnap& sus, float distSq, DWORD nowMs) {
+    CopCombatStyleTrack* track = nullptr;
+    bool isNew = false;
+    for (int i = 0; i < g_copStyleCount; ++i) {
+        if (g_copStyleTracks[i].copHandle == cop.handle) {
+            track = &g_copStyleTracks[i];
+            break;
+        }
+    }
+    if (!track) {
+        if (IsCopInStyleCooldown(cop.handle, nowMs)) return;
+        if (g_copStyleCount >= MAX_COP_STYLE_TRACK) return;
+        if (!IsNativeAvailable(N_SET_PED_COMBAT_STYLE)) return;
+
+        PushCopNonLethalStyleNatives(cop.ref);
+        track = &g_copStyleTracks[g_copStyleCount++];
+        *track = CopCombatStyleTrack{};
+        track->copRef             = cop.ref;
+        track->copHandle          = cop.handle;
+        track->susHandle          = sus.handle;
+        track->appliedMs          = nowMs;
+        track->lastRefreshMs      = nowMs;
+        track->lastStyleReapplyMs = nowMs;
+        track->lastInVehicle      = cop.inVehicle;
+        isNew = true;
+        LogMsg("[NONLETHAL-STYLE] Applied to cop=0x%X for sus=0x%X (veh=%d)",
+               cop.handle, sus.handle, cop.inVehicle ? 1 : 0);
+    } else {
+        track->susHandle     = sus.handle;
+        track->lastRefreshMs = nowMs;
+    }
+
+    const bool justExitedVeh = (!isNew && track->lastInVehicle && !cop.inVehicle);
+    track->lastInVehicle = cop.inVehicle;
+
+    // Engine resets/overrides combat style when a cop is recruited or exits cruiser into foot combat.
+    // Re-apply immediately on vehicle->foot transition, or every 3s while on foot (zero cost while driving).
+    if (!isNew && !cop.inVehicle && IsNativeAvailable(N_SET_PED_COMBAT_STYLE)) {
+        if (justExitedVeh || (nowMs - track->lastStyleReapplyMs) >= 3000u) {
+            PushCopNonLethalStyleNatives(cop.ref);
+            track->lastStyleReapplyMs = nowMs;
+            if (justExitedVeh) {
+                LogMsg("[NONLETHAL-STYLE] Refreshed on foot exit cop=0x%X for sus=0x%X",
+                       cop.handle, sus.handle);
+            }
+        }
+    }
+
+    // Live-firearm guard for on-foot cops within 45m (throttled to 500ms, or immediate on foot exit).
+    // Short-circuits on taser/unarmed with 1 native call; caches HAS_PED_GOT_WEAPON(taser) once per cop.
+    if (!cop.inVehicle && distSq <= (45.0f * 45.0f) &&
+        (justExitedVeh || isNew || (nowMs - track->lastWeaponCheckMs) >= 500u)) {
+        track->lastWeaponCheckMs = nowMs;
+        const uint32_t curW = Native_GetCurrentPedWeapon(cop.ref);
+        if (curW != 0u && curW != WEAPON_TASER && curW != WEAPON_UNARMED_FALLBACK &&
+            CallBoolEI(N_IS_PED_ARMED, cop.ref, 4)) {
+            if (track->hasTaser < 0) {
+                track->hasTaser = Native_HasPedGotWeapon(cop.ref, WEAPON_TASER) ? 1 : 0;
+            }
+            const char* swapTarget = "UNARMED";
+            if (track->hasTaser == 1) {
+                Native_SetCurrentPedWeapon(cop.ref, WEAPON_TASER, true);
+                swapTarget = "TASER";
+            } else {
+                HolsterCopToUnarmed(cop.ref);
+            }
+            if (IsNativeAvailable(N_SET_PED_COMBAT_STYLE) && (nowMs - track->lastStyleReapplyMs) >= 1000u) {
+                PushCopNonLethalStyleNatives(cop.ref);
+                track->lastStyleReapplyMs = nowMs;
+            }
+            if (track->lastDisarmLogMs == 0u || (nowMs - track->lastDisarmLogMs) >= 3000u) {
+                track->lastDisarmLogMs = nowMs;
+                LogMsg("[NONLETHAL-DISARM] cop=0x%X swapped firearm 0x%08X -> %s for sus=0x%X (d=%.1fm)",
+                       cop.handle, curW, swapTarget, sus.handle, sqrtf(distSq));
+            }
+        }
+    }
 }
 
 static void MaintainNativeNonLethalForce(int pedCount, bool playerWanted, DWORD nowMs) {
@@ -4686,7 +5415,21 @@ static void MaintainNativeNonLethalForce(int pedCount, bool playerWanted, DWORD 
         const bool isLethal = s.isArmedGun || s.isShooting || s.isDeadlyMelee ||
                               IsRecentGunman(s.handle, nowMs) || (s.wantedLevel >= 3);
         if (s.wantedLevel >= 3) {
-            Native_SetCanLawArrest(s.ref, false);
+            struct DisallowCache { uint32_t handle; DWORD ms; };
+            static DisallowCache s_disCache[32] = {};
+            static uint32_t s_disNext = 0;
+            bool recentlySet = false;
+            for (int k = 0; k < 32; ++k) {
+                if (s_disCache[k].handle == s.handle && (nowMs - s_disCache[k].ms) < 2000u) {
+                    recentlySet = true;
+                    break;
+                }
+            }
+            if (!recentlySet) {
+                Native_SetCanLawArrest(s.ref, false);
+                s_disCache[s_disNext & 31u] = { s.handle, nowMs };
+                ++s_disNext;
+            }
         }
         if (isLethal) anyLethalActive = true;
         else if (s.hasWantedOrIncident && !s.isDownedNonLethal) anyNonLethalCandidate = true;
@@ -4705,8 +5448,9 @@ static void MaintainNativeNonLethalForce(int pedCount, bool playerWanted, DWORD 
             const PedSnap& sus = g_peds[si];
             if (sus.isCop || !sus.hasWantedOrIncident || sus.isDownedNonLethal) continue;
             if (WasSuspectHandled(sus.handle, nowMs)) continue;
-            if (DistSq(cop.pos, sus.pos) <= r2) {
-                ApplyCopNonLethalStyle(cop, sus, nowMs);
+            const float d2 = DistSq(cop.pos, sus.pos);
+            if (d2 <= r2) {
+                ApplyCopNonLethalStyle(cop, sus, d2, nowMs);
                 break;
             }
         }
@@ -4833,7 +5577,11 @@ static void TickNativeTaskArrest(int pedCount, DWORD nowMs) {
             DWORD firstMs = 0;
             uint32_t trackedCop = 0;
             GetNativeArrestFirstIssuedMs(sus.handle, &firstMs, &trackedCop);
-            DisengageBystandersForNativeArrest(sus, trackedCop, pedCount, nowMs);
+            static DWORD s_lastBystanderDisengageMs = 0;
+            if (s_lastBystanderDisengageMs == 0 || (nowMs - s_lastBystanderDisengageMs) >= 300u) {
+                s_lastBystanderDisengageMs = nowMs;
+                DisengageBystandersForNativeArrest(sus, trackedCop, pedCount, nowMs);
+            }
             if (ShouldLogNativeProg(sus.handle, nowMs)) {
                 LogMsg("[NATIVE-ARREST-PROG] sus=0x%X beingArrested=1 elapsed=%lums",
                        sus.handle, firstMs ? static_cast<unsigned long>(nowMs - firstMs) : 0UL);
@@ -5070,6 +5818,8 @@ static void ResetMissionTransientState() {
     for (int i = 0; i < MAX_STANDOFFS; ++i) g_standoffs[i] = StandoffEntry{};
     for (int i = 0; i < MAX_RECENT_GUNMEN; ++i) g_recentGunmen[i] = RecentGunman{};
     g_recentGunmanCursor = 0;
+    for (int i = 0; i < MAX_RECENT_WANTED; ++i) g_recentWanted[i] = RecentWantedEntry{};
+    g_recentWantedCursor = 0;
     for (int i = 0; i < MAX_COP_VEH_TRACK; ++i) g_copVehTracks[i] = CopVehTrack{};
     for (int i = 0; i < MAX_BYSTANDER_COOLDOWNS; ++i) g_bystanderCooldowns[i] = BystanderCooldown{};
 }
@@ -5139,6 +5889,32 @@ static void DisengageBystanderCops(int pedCount, DWORD nowMs) {
             LogMsg("[BYSTANDER] Disengaged cop=0x%X from suspect=0x%X (combat=%d melee=%d hit=%d dist=%.1fm)",
                    p.handle, s.suspectHandle,
                    inCombat ? 1 : 0, inMelee ? 1 : 0, hitSus ? 1 : 0, sqrtf(d2));
+        }
+    }
+    for (int mi = 0; mi < MAX_MED_GUARDS; ++mi) {
+        MedGuardSession& mg = g_medGuards[mi];
+        if (!mg.active || !CallBoolE(N_DOES_ENTITY_EXIST, mg.suspectRef)) continue;
+        Vec3 susPos = Native_GetEntityCoords(mg.suspectRef);
+        for (int pi = 0; pi < pedCount; ++pi) {
+            const PedSnap& p = g_peds[pi];
+            if (!p.isCop || p.inVehicle) continue;
+            if (IsEntityInAnySession(p.ref, p.handle)) continue;
+            float d2 = DistSq(p.pos, susPos);
+            if (d2 > 25.0f * 25.0f) continue;
+            bool inCombat = CallBoolEE(N_IS_PED_IN_COMBAT, p.ref, mg.suspectRef);
+            bool inMelee  = false;
+            if (!inCombat && CallBoolE(N_IS_PED_IN_MELEE_COMBAT, p.ref)) {
+                EntityRef mt = CallEntityE(N_GET_MELEE_TARGET_FOR_PED, p.ref);
+                inMelee = (mt == mg.suspectRef) || (d2 <= 4.5f * 4.5f);
+            }
+            if (!inCombat && !inMelee) continue;
+            if (!CheckAndStampBystanderCooldown(p.handle, nowMs)) continue;
+            Native_SetPedKeepTask(p.ref, false);
+            Native_ClearPedTasks(p.ref, true);
+            Native_TaskStandStill(p.ref, 2500);
+            ClearSuspectWantedAndHostility(mg.suspectRef);
+            LogMsg("[BYSTANDER] Disengaged cop=0x%X from med-guard target=0x%X (combat=%d melee=%d dist=%.1fm)",
+                   p.handle, mg.suspectHandle, inCombat ? 1 : 0, inMelee ? 1 : 0, sqrtf(d2));
         }
     }
 }
@@ -5771,6 +6547,8 @@ static bool BindGameAndViceHook() {
         g_fnCaptureVehDesc       = reinterpret_cast<FnCaptureVehDesc>(g_gameBase + RVA_CAPTURE_VEH_DESC);
         g_fnReportFin            = reinterpret_cast<FnCrimeReportFin>(g_gameBase + RVA_CRIME_REPORT_FIN);
         g_fnReportCrime          = reinterpret_cast<FnLawReportCrime>(g_gameBase + RVA_LAW_REPORT_CRIME);
+        g_fnGetPedInjuryComp     = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_INJURY_COMP);
+        g_fnFindIncById          = reinterpret_cast<FnFindIncById>(g_gameBase + RVA_FIND_INCIDENT_BY_ID);
         const bool initMission = g_cfg.missionGuardEnabled &&
             (mission_guard::ReadMissionFlag(g_gameBase) || mission_guard::ReadPedSwapActive(g_gameBase));
         g_missionSuspended.store(initMission, std::memory_order_release);
@@ -5965,14 +6743,23 @@ static void ScriptMain() {
         }
 
         TickSessions(playerRef, playerPos, pedCount, nowMs);
+        TickMedGuards(playerPos, pedCount, nowMs);
 
         if (pedCount > 0 && g_cfg.nativeNonLethalForce) {
             MaintainNativeNonLethalForce(pedCount, ignoreWanted, nowMs);
+        } else if (ignoreWanted && g_copStyleCount > 0) {
+            PruneCopCombatStyles(pedCount, false, true, nowMs);
         }
         if (pedCount > 0 && !ignoreWanted && g_cfg.nativeTaskArrestMode) {
             TickNativeTaskArrest(pedCount, nowMs);
             if (g_cfg.nativeArrestHandToEscort) {
                 TryStartEscortForNativelyCuffed(pedCount, nowMs);
+            }
+        }
+
+        if (pedCount > 0 && !ignoreWanted) {
+            if (TryStartNewMedGuard(pedCount, nowMs)) {
+                DisengageBystanderCops(pedCount, nowMs);
             }
         }
 

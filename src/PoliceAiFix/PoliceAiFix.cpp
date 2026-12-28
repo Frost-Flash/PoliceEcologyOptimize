@@ -193,9 +193,36 @@ using FnGetPedLawOrder   = void* (*)(uint32_t);
 using FnGetLawSquad      = void* (*)(uint32_t);
 using FnGetLawIncident   = void* (*)(uint32_t);
 using FnLawOrderTick     = void (*)(void*);
+using FnConvertPos       = void (*)(const float* local4, float* world4);
+
+static constexpr uintptr_t RVA_CONVERT_POS   = 0x04DC3790;
 
 static FnResolveEntity    g_fnResolve        = nullptr;
 static FnBuildEntityRef   g_fnBuildRef       = nullptr;
+static FnConvertPos       g_fnConvertPos     = nullptr;
+
+static inline bool ReadEntityWorldPosFast(uintptr_t pedObj, float& outX, float& outY, float& outZ) {
+    if (!g_fnConvertPos || pedObj <= 0x10000ULL) return false;
+    alignas(16) float local4[4] = {};
+    if (!fast_mem::SafeRead(pedObj + 0x70, local4, sizeof(local4))) return false;
+    alignas(16) float world4[4] = {};
+    g_fnConvertPos(local4, world4);
+    if (!std::isfinite(world4[0]) || !std::isfinite(world4[1]) || !std::isfinite(world4[2])) return false;
+    outX = world4[0];
+    outY = world4[1];
+    outZ = world4[2];
+    return true;
+}
+
+struct PedMetaCache {
+    EntityRef ref{};
+    uint32_t  relCur     = 0;
+    DWORD     relStampMs = 0;
+    uint8_t   valid      = 0;
+    uint8_t   isHuman    = 0;
+    uint8_t   sameBuddy  = 0;
+};
+static PedMetaCache g_pedMeta[1024];
 static FnGetPedLawComp    g_fnGetLawComp     = nullptr;
 static FnIsPedACop        g_fnIsPedACop      = nullptr;
 static FnSlotBool         g_fnIsLocalPlayer  = nullptr;
@@ -1533,26 +1560,64 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         // Skip permanent (popType==6) and optionally mission/random-event (popType==7) script entities.
         if (entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds)) continue;
 
+        bool preCop = false;
+        bool preCopKnown = false;
+        if (g_fnGetLawComp && g_fnIsPedACop) {
+            void* lawComp = g_fnGetLawComp(handle);
+            preCop = (lawComp && g_fnIsPedACop(lawComp, 0));
+            preCopKnown = true;
+        }
+
+        Vec3 pos{0.0f, 0.0f, 0.0f};
+        const bool gotFastPos = ReadEntityWorldPosFast(pedObj, pos.x, pos.y, pos.z);
+        if (preCopKnown && !preCop && gotFastPos && !FindThreat(handle) &&
+            DistSq(pos, playerPos) > (120.0f * 120.0f)) {
+            continue;
+        }
+
         EntityRef ref = {0, 0};
         g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
         if (!ref.valid() || ref == playerRef) continue;
         if (secondaryRef.valid() && ref == secondaryRef) continue;
-        if (!CallBoolE(N_DOES_ENTITY_EXIST, ref)) continue;
         if (CallBoolEI(N_IS_PED_DEAD_OR_DYING, ref, 0)) continue;
-        if (CallBoolE(N_IS_PED_A_PLAYER, ref)) continue;
-        if (playerRef.valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerRef, ref)) continue;
-        if (playerRelGrp != 0u && CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref) == playerRelGrp) continue;
 
-        bool isCop = IsPedACopFast(handle, ref);
-        if (isCop && entity_script_guard::IsScriptLockedPed(g_gameBase, handle)) continue;
-        if (!isCop && !CallBoolE(N_IS_PED_HUMAN, ref)) continue;
-
-        if ((scanMeleeOnPlayer || scanDirectNpcCrimes) && i < MAX_HP_SLOTS) {
-            UpdatePedHealthTrack(g_hpTrack[i], ref, CallIntE(N_GET_ENTITY_HEALTH, ref), nowMs);
+        bool isCop = preCopKnown ? preCop : IsPedACopFast(handle, ref);
+        if (isCop) {
+            if (entity_script_guard::IsScriptLockedPed(g_gameBase, handle)) continue;
+        } else {
+            PedMetaCache& mc = g_pedMeta[i < 1024u ? i : 0u];
+            if (i < 1024u && mc.valid && mc.ref == ref) {
+                if (mc.sameBuddy || !mc.isHuman) continue;
+                if (playerRelGrp != 0u) {
+                    if ((nowMs - mc.relStampMs) >= 4000u) {
+                        mc.relCur = CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref);
+                        mc.relStampMs = nowMs;
+                    }
+                    if (mc.relCur == playerRelGrp) continue;
+                }
+            } else {
+                const bool sameBuddy = playerRef.valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerRef, ref);
+                const bool isHuman   = sameBuddy ? true : CallBoolE(N_IS_PED_HUMAN, ref);
+                const uint32_t relCur = (sameBuddy || !isHuman || playerRelGrp == 0u) ? 0u : CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref);
+                if (i < 1024u) {
+                    mc.ref        = ref;
+                    mc.valid      = 1;
+                    mc.sameBuddy  = sameBuddy ? 1 : 0;
+                    mc.isHuman    = isHuman ? 1 : 0;
+                    mc.relCur     = relCur;
+                    mc.relStampMs = nowMs;
+                }
+                if (sameBuddy || !isHuman) continue;
+                if (playerRelGrp != 0u && relCur == playerRelGrp) continue;
+            }
         }
 
-        Vec3 pos{0.0f, 0.0f, 0.0f};
-        if (!Native_GetEntityCoords(ref, pos)) continue;
+        if (!gotFastPos && !Native_GetEntityCoords(ref, pos)) continue;
+
+        if (!isCop && g_cfg.meleeMinDamage > 0 && (scanMeleeOnPlayer || scanDirectNpcCrimes) &&
+            i < MAX_HP_SLOTS && DistSq(pos, playerPos) <= 100.0f * 100.0f) {
+            UpdatePedHealthTrack(g_hpTrack[i], ref, CallIntE(N_GET_ENTITY_HEALTH, ref), nowMs);
+        }
 
         bool shooting    = false;
         bool armedCombat = false;
@@ -2302,6 +2367,11 @@ static void ScriptMain() {
             }
         }
 
+        static LARGE_INTEGER s_qpcFreq{};
+        if (s_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&s_qpcFreq);
+        LARGE_INTEGER qpcTickStart{};
+        QueryPerformanceCounter(&qpcTickStart);
+
         EntityRef playerRef = CallEntity0(N_PLAYER_PED_ID);
         if (!playerRef.valid()) {
             ResetAllState();
@@ -2329,12 +2399,14 @@ static void ScriptMain() {
                        (lp.blueB258 > 0) ||
                        (playerWL == 0 && lp.activeZones > 0);
         bool scanShootersNow = g_cfg.fixBlueCircleShooters &&
-                               (!g_cfg.onlyInBlueCircle || preBlue || lp.activeZones > 0);
+                               (!g_cfg.onlyInBlueCircle || preBlue);
 
         bool scanDirectNpcCrimes = meleeFixActive && g_cfg.copWitnessNpcCrimes;
         PedPoolInfo pp{};
         int pedCount = ScanPedPool(playerRef, secondaryRef, playerVt, playerPos,
                                    scanShootersNow, meleeFixActive, scanDirectNpcCrimes, &pp);
+        LARGE_INTEGER qpcAfterScan{};
+        QueryPerformanceCounter(&qpcAfterScan);
 
         if (!loggedPools) {
             loggedPools = true;
@@ -2473,14 +2545,22 @@ static void ScriptMain() {
                        totalCopBlueCircles,
                        static_cast<unsigned long long>(g_hookTotalTicks.load(std::memory_order_relaxed)));
             }
+            LARGE_INTEGER qpcTickEnd{};
+            QueryPerformanceCounter(&qpcTickEnd);
+            if (s_qpcFreq.QuadPart > 0) {
+                const double invMs   = 1000.0 / static_cast<double>(s_qpcFreq.QuadPart);
+                const double totalMs = static_cast<double>(qpcTickEnd.QuadPart - qpcTickStart.QuadPart) * invMs;
+                if (totalMs >= 15.0) {
+                    const double scanMs = static_cast<double>(qpcAfterScan.QuadPart - qpcTickStart.QuadPart) * invMs;
+                    const double postMs = static_cast<double>(qpcTickEnd.QuadPart - qpcAfterScan.QuadPart) * invMs;
+                    LogMsg("[SLOW-TICK] total=%.1fms (scan=%.1f post=%.1f) peds=%d cops=%d idle=1", totalMs, scanMs, postMs, pedCount, copCount);
+                }
+            }
             if (anyCopInCombatForF3) {
                 // Cop is actively in combat right now — poll at activeTickMs (damage record persists until cleared)
                 vh_scriptWait(static_cast<DWORD>(g_cfg.activeTickMs));
-            } else if ((meleeFixActive || (g_cfg.copAttackNpcBlueCircle && !anyLawZone && playerWL == 0)) && copCount > 0) {
-                // Keep uniform per-frame cadence at 30 FPS so Frame Generation does not see 10Hz frame-time spikes
-                vh_scriptWait(33);
             } else {
-                vh_scriptWait(100);
+                vh_scriptWait(150);
             }
             continue;
         }
@@ -2770,6 +2850,17 @@ static void ScriptMain() {
                    static_cast<unsigned long long>(g_hookTotalTicks.load(std::memory_order_relaxed)));
         }
 
+        LARGE_INTEGER qpcTickEnd{};
+        QueryPerformanceCounter(&qpcTickEnd);
+        if (s_qpcFreq.QuadPart > 0) {
+            const double invMs   = 1000.0 / static_cast<double>(s_qpcFreq.QuadPart);
+            const double totalMs = static_cast<double>(qpcTickEnd.QuadPart - qpcTickStart.QuadPart) * invMs;
+            if (totalMs >= 15.0) {
+                const double scanMs = static_cast<double>(qpcAfterScan.QuadPart - qpcTickStart.QuadPart) * invMs;
+                const double postMs = static_cast<double>(qpcTickEnd.QuadPart - qpcAfterScan.QuadPart) * invMs;
+                LogMsg("[SLOW-TICK] total=%.1fms (scan=%.1f post=%.1f) peds=%d cops=%d idle=0", totalMs, scanMs, postMs, pedCount, copCount);
+            }
+        }
         vh_scriptWait(static_cast<DWORD>(g_cfg.activeTickMs));
     }
 
@@ -2818,6 +2909,7 @@ static bool BindViceHook() {
     if (g_buildVerified) {
         g_fnResolve        = reinterpret_cast<FnResolveEntity>(g_gameBase + RVA_RESOLVE_ENTITY);
         g_fnBuildRef       = reinterpret_cast<FnBuildEntityRef>(g_gameBase + RVA_BUILD_ENTITY_REF);
+        g_fnConvertPos     = reinterpret_cast<FnConvertPos>(g_gameBase + RVA_CONVERT_POS);
         g_fnGetLawComp     = reinterpret_cast<FnGetPedLawComp>(g_gameBase + RVA_GET_PED_LAW_COMP);
         g_fnIsPedACop      = reinterpret_cast<FnIsPedACop>(g_gameBase + RVA_IS_PED_A_COP);
         g_fnIsLocalPlayer  = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_LOCAL_PLAYER);

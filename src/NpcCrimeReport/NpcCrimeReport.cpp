@@ -625,7 +625,7 @@ static void Hud_GetColorFromName(uint32_t colorHash, int32_t& outR, int32_t& out
     vh::nativeCall();
 }
 
-static bool IsPedAPlayer(const EntityRef& e) {
+[[maybe_unused]] static bool IsPedAPlayer(const EntityRef& e) {
     vh::nativeInit(N_IS_PED_A_PLAYER);
     PushEntity(e);
     uint64_t* r = vh::nativeCall();
@@ -890,7 +890,7 @@ struct Config {
     int   allowReportWhenPlayerWanted = 1; // 1 = ignore player's own wanted level/incident when gating NPC reports
     int   postCircleCooldownMs   = 15000;// Cooldown (ms) after previous blue circle clears before next NPC report
     int   logLevel               = 1;    // 0=off, 1=events, 2=verbose
-    int   tickMs                 = 100;  // Fiber scan interval (ms)
+    int   tickMs                 = 150;  // Fiber scan interval (ms)
     float witnessRadius          = 45.0f;// Max distance from brawling NPC to a civilian witness
     float gunWitnessRadius       = 70.0f;// Max distance from shooting NPC to a civilian witness
     int   witnessRequireLos      = 1;    // 1=require HAS_ENTITY_CLEAR_LOS_TO_ENTITY for civilian witnesses, 0=radius only
@@ -1014,7 +1014,7 @@ static void InitPathsAndConfig() {
     g_cfg.allowReportWhenPlayerWanted = rdInt("allow_report_when_player_wanted", 1);
     g_cfg.postCircleCooldownMs   = rdInt("post_circle_cooldown_ms", 15000);
     g_cfg.logLevel               = rdInt("log_level", 1);
-    g_cfg.tickMs                 = rdInt("tick_ms", 100);
+    g_cfg.tickMs                 = rdInt("tick_ms", 150);
     g_cfg.witnessRadius          = rdFloat("witness_radius", 45.0f);
     g_cfg.gunWitnessRadius       = rdFloat("gun_witness_radius", 70.0f);
     g_cfg.skipIfCopWithin        = rdFloat("skip_if_cop_within", 7.0f);
@@ -1124,6 +1124,9 @@ using FnScriptLockOp     = void (*)(void*);
 using FnRemoveScriptResourceGlobal = void (*)(uint16_t resType, int32_t handle);
 using FnCBlipSetStyle    = void (*)(void* blipObj, uint32_t styleHash);
 using FnMarkBlipDirty    = void (*)(int32_t blipHandle);
+using FnConvertPos       = void (*)(const float* local4, float* world4);
+
+static constexpr uintptr_t RVA_CONVERT_POS     = 0x04DC3790;
 
 static uintptr_t          g_gameBase           = 0;
 static FnScriptLockOp     g_fnScriptLockAcquire = nullptr;
@@ -1133,6 +1136,30 @@ static FnCBlipSetStyle    g_fnCBlipSetStyle     = nullptr;
 static FnMarkBlipDirty    g_fnMarkBlipDirty     = nullptr;
 static FnResolveEntity    g_fnResolve          = nullptr;
 static FnBuildEntityRef   g_fnBuildRef         = nullptr;
+static FnConvertPos       g_fnConvertPos       = nullptr;
+
+static inline bool ReadEntityWorldPosFast(uintptr_t pedObj, float outPos[3]) {
+    if (!g_fnConvertPos || pedObj <= 0x10000ULL) return false;
+    alignas(16) float local4[4] = {};
+    if (!SafeRead(pedObj + 0x70, local4, sizeof(local4))) return false;
+    alignas(16) float world4[4] = {};
+    g_fnConvertPos(local4, world4);
+    if (!std::isfinite(world4[0]) || !std::isfinite(world4[1]) || !std::isfinite(world4[2])) return false;
+    outPos[0] = world4[0];
+    outPos[1] = world4[1];
+    outPos[2] = world4[2];
+    return true;
+}
+
+struct PedMetaCache {
+    EntityRef ref{};
+    uint32_t  relCur     = 0;
+    DWORD     relStampMs = 0;
+    uint8_t   valid      = 0;
+    uint8_t   isHuman    = 0;
+    uint8_t   sameBuddy  = 0;
+};
+static PedMetaCache g_pedMeta[1024];
 static FnSlotPtr          g_fnGetLawComp       = nullptr;
 static FnIsPedACopEng     g_fnIsPedACop         = nullptr;
 static FnSlotBool         g_fnIsLocalPlayer     = nullptr;
@@ -2418,14 +2445,10 @@ static bool SetPureColorModRgb(uint32_t rgb) {
     if (g_pureColorCompAddr == 0) return false;
     const uintptr_t colAddr = g_pureColorCompAddr + 0x10u;
     const uintptr_t rawAddr = g_pureColorCompAddr + 0x14u;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(colAddr), &mbi, sizeof(mbi)) != sizeof(mbi) ||
-        mbi.State != MEM_COMMIT) {
-        return false;
-    }
-    bool writable = (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
+    bool writable = fast_mem::IsWritable(colAddr, 8);
     DWORD oldProt = 0;
     if (!writable) {
+        if (!fast_mem::IsReadable(colAddr, 8)) return false;
         if (!VirtualProtect(reinterpret_cast<LPVOID>(colAddr), 8, PAGE_READWRITE, &oldProt)) return false;
     }
     if (!g_pureColorPatched) {
@@ -2445,16 +2468,13 @@ static void RestorePureColorMod() {
     if (!g_pureColorPatched || g_pureColorCompAddr == 0) return;
     const uintptr_t colAddr = g_pureColorCompAddr + 0x10u;
     const uintptr_t rawAddr = g_pureColorCompAddr + 0x14u;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(colAddr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
-        mbi.State == MEM_COMMIT) {
-        bool writable = (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
-        DWORD oldProt = 0;
-        if (writable || VirtualProtect(reinterpret_cast<LPVOID>(colAddr), 8, PAGE_READWRITE, &oldProt)) {
-            *reinterpret_cast<uint32_t*>(colAddr) = g_origPureColorVal;
-            *reinterpret_cast<uint8_t*>(rawAddr)  = g_origPureColorRaw;
-            if (!writable) VirtualProtect(reinterpret_cast<LPVOID>(colAddr), 8, oldProt, &oldProt);
-        }
+    bool writable = fast_mem::IsWritable(colAddr, 8);
+    DWORD oldProt = 0;
+    if (writable || (fast_mem::IsReadable(colAddr, 8) &&
+                     VirtualProtect(reinterpret_cast<LPVOID>(colAddr), 8, PAGE_READWRITE, &oldProt))) {
+        *reinterpret_cast<uint32_t*>(colAddr) = g_origPureColorVal;
+        *reinterpret_cast<uint8_t*>(rawAddr)  = g_origPureColorRaw;
+        if (!writable) VirtualProtect(reinterpret_cast<LPVOID>(colAddr), 8, oldProt, &oldProt);
     }
     g_pureColorPatched = false;
 }
@@ -3150,13 +3170,42 @@ static uintptr_t FindBlipPtrInPool(int32_t blipHandle) {
     if (!SafeReadT(pool + 0x0Cu, count)  || count == 0u || count > 4096u) return 0;
     if (!SafeReadT(pool + 0x28u, flags)  || flags <= 0x10000ULL) return 0;
     SafeReadT(pool + 0x30u, mask);
+
+    struct BlipCacheEntry { int32_t handle; uint32_t idx; uintptr_t ptr; };
+    static uintptr_t s_cachedPool = 0, s_cachedBase = 0;
+    static uint32_t  s_cachedStride = 0;
+    static BlipCacheEntry s_cache[32] = {};
+    static uint32_t  s_next = 0;
+    if (s_cachedPool != pool || s_cachedBase != base || s_cachedStride != stride) {
+        s_cachedPool = pool; s_cachedBase = base; s_cachedStride = stride;
+        std::memset(s_cache, 0, sizeof(s_cache));
+    } else {
+        for (int k = 0; k < 32; ++k) {
+            if (s_cache[k].handle == blipHandle && s_cache[k].idx < count) {
+                uint32_t slotFlag = 0;
+                int32_t curHandle = 0;
+                if (SafeReadT(flags + static_cast<uintptr_t>(s_cache[k].idx) * 4u, slotFlag) &&
+                    (mask == 0u || (slotFlag & mask) == mask) &&
+                    SafeReadT(s_cache[k].ptr + 0x140u, curHandle) && curHandle == blipHandle) {
+                    return s_cache[k].ptr;
+                }
+                s_cache[k].handle = 0;
+                break;
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t slotFlag = 0;
         if (!SafeReadT(flags + static_cast<uintptr_t>(i) * 4u, slotFlag)) continue;
         if (mask != 0u && (slotFlag & mask) != mask) continue;
         const uintptr_t blip = base + static_cast<uintptr_t>(i) * stride;
         int32_t handle = 0;
-        if (SafeReadT(blip + 0x140u, handle) && handle == blipHandle) return blip;
+        if (SafeReadT(blip + 0x140u, handle) && handle == blipHandle) {
+            s_cache[s_next & 31u] = { blipHandle, i, blip };
+            ++s_next;
+            return blip;
+        }
     }
     return 0;
 }
@@ -3233,7 +3282,14 @@ static void ApplyWantedBlipVisual(WantedZoneBlip& b, bool wantRed) {
             } else {
                 SafeRemoveBlip(b.blip);
                 b.blip = Map_BlipAddForRadius(outerStyle, b.lastX, b.lastY, b.lastZ, b.lastRadius, g_cfg.wantedBlipFlag != 0);
-                if (b.blip != 0) b.styleHash = outerStyle;
+                if (b.blip != 0) {
+                    b.styleHash = outerStyle;
+                } else {
+                    if (b.innerBlip != 0) { SafeRemoveBlip(b.innerBlip); b.innerBlip = 0; }
+                    if (b.starBlip != 0)  { SafeRemoveBlip(b.starBlip);  b.starBlip = 0; }
+                    b.activeColorState = -1;
+                    return;
+                }
             }
         }
         if (b.innerBlip != 0) {
@@ -3830,36 +3886,16 @@ static void SampleActiveIncidentRadiiDiag(uint32_t playerRaw, const EntityRef& p
 // Update RadiusBlipTarget+0x30 (broadcast float4 radius) in place without blip flicker.
 static bool UpdateRadiusBlipInPlace(int32_t blipHandle, float newRadius) {
     if (blipHandle == 0 || !g_gameBase || !std::isfinite(newRadius) || newRadius < 5.0f) return false;
-    uintptr_t pool = 0;
-    if (!SafeReadT(g_gameBase + RVA_BLIP_POOL_PTR, pool) || pool <= 0x10000ULL) return false;
-    uintptr_t base = 0, flags = 0;
-    uint32_t stride = 0, count = 0, mask = 0;
-    if (!SafeReadT(pool + 0x00u, base)   || base <= 0x10000ULL) return false;
-    if (!SafeReadT(pool + 0x08u, stride) || stride < 0x150u || stride > 0x1000u) return false;
-    if (!SafeReadT(pool + 0x0Cu, count)  || count == 0u || count > 4096u) return false;
-    if (!SafeReadT(pool + 0x28u, flags)  || flags <= 0x10000ULL) return false;
-    SafeReadT(pool + 0x30u, mask);
-
+    const uintptr_t blip = FindBlipPtrInPool(blipHandle);
+    if (blip == 0) return false;
     const uintptr_t radiusVt = g_gameBase + RVA_VTABLE_RADIUS_BLIP_TARGET;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t slotFlag = 0;
-        if (!SafeReadT(flags + static_cast<uintptr_t>(i) * 4u, slotFlag)) continue;
-        if (mask != 0u && (slotFlag & mask) != mask) continue;
-
-        const uintptr_t blip = base + static_cast<uintptr_t>(i) * stride;
-        int32_t handle = 0;
-        if (!SafeReadT(blip + 0x140u, handle) || handle != blipHandle) continue;
-
-        uintptr_t target = 0;
-        if (!SafeReadT(blip + 0xB0u, target) || target <= 0x10000ULL) return false;
-        uintptr_t tvt = 0;
-        if (!SafeReadT(target, tvt) || tvt != radiusVt) return false;
-
-        float r4[4] = { newRadius, newRadius, newRadius, newRadius };
-        std::memcpy(reinterpret_cast<void*>(target + 0x30u), r4, sizeof(r4));
-        return true;
-    }
-    return false;
+    uintptr_t target = 0;
+    if (!SafeReadT(blip + 0xB0u, target) || target <= 0x10000ULL) return false;
+    uintptr_t tvt = 0;
+    if (!SafeReadT(target, tvt) || tvt != radiusVt) return false;
+    float r4[4] = { newRadius, newRadius, newRadius, newRadius };
+    std::memcpy(reinterpret_cast<void*>(target + 0x30u), r4, sizeof(r4));
+    return true;
 }
 
 // Pure native wanted-state sight check: queries CPedWantedComponent (C4A) + 0xCCC8
@@ -3976,6 +4012,10 @@ static void MaintainWantedZoneBlips(int nSnaps, DWORD now) {
         return;
     }
 
+    struct CachedInc { uint32_t slot; bool has; NpcIncidentCircleInfo info; };
+    CachedInc cachedIncs[MAX_WANTED_BLIPS] = {};
+    int cachedIncCount = 0;
+
     // 1. Prune / validate existing blips
     for (int i = 0; i < MAX_WANTED_BLIPS; ++i) {
         WantedZoneBlip& b = g_zoneBlips[i];
@@ -3986,9 +4026,6 @@ static void MaintainWantedZoneBlips(int nSnaps, DWORD now) {
             RemoveZoneBlipEntry(b);
             continue;
         }
-
-        NpcIncidentCircleInfo activeIncInfo{};
-        const bool hasActiveInc = QueryNpcLawIncidentCircle(b.slot, activeIncInfo);
 
         int foundIdx = -1;
         for (int si = 0; si < nSnaps; ++si) {
@@ -4002,6 +4039,13 @@ static void MaintainWantedZoneBlips(int nSnaps, DWORD now) {
             RemoveZoneBlipEntry(b);
             continue;
         }
+
+        NpcIncidentCircleInfo activeIncInfo{};
+        const bool hasActiveInc = QueryNpcLawIncidentCircle(b.slot, activeIncInfo);
+        if (cachedIncCount < MAX_WANTED_BLIPS) {
+            cachedIncs[cachedIncCount++] = { b.slot, hasActiveInc, activeIncInfo };
+        }
+
         const PedSnap& crim = g_snaps[foundIdx];
         const char* removeReason = nullptr;
         if (!IsEntityVisible(crim.ref)) removeReason = "invisible";
@@ -4021,7 +4065,19 @@ static void MaintainWantedZoneBlips(int nSnaps, DWORD now) {
         if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(crim.rawSlot)) continue;
         const int liveStars = GetPedWantedLevel(crim.ref);
         NpcIncidentCircleInfo incInfo{};
-        const bool hasInc = QueryNpcLawIncidentCircle(crim.slot, incInfo);
+        bool hasInc = false;
+        bool incFoundInCache = false;
+        for (int ci = 0; ci < cachedIncCount; ++ci) {
+            if (cachedIncs[ci].slot == crim.slot) {
+                hasInc = cachedIncs[ci].has;
+                incInfo = cachedIncs[ci].info;
+                incFoundInCache = true;
+                break;
+            }
+        }
+        if (!incFoundInCache) {
+            hasInc = QueryNpcLawIncidentCircle(crim.slot, incInfo);
+        }
         if (!IsLawIncidentActive(crim.ref) && liveStars <= 0 && !hasInc) continue;
         if (IsPedCuffed(crim.ref)) continue;
         if (!IsEntityVisible(crim.ref)) continue;
@@ -4401,7 +4457,7 @@ static void ScriptMain() {
             } else if (mt == mission_guard::kExited) {
                 Log(1, "[MISSION-GUARD] RESUME flag=0 — NpcCrimeReport resuming fresh");
                 g_hudAlert = HudAlertState{};
-                if (g_cfg.enableWitnessFeedPatch || g_cfg.enablePoliceRecogPatches) {
+                if (g_cfg.enableWitnessFeedPatch || g_cfg.enablePoliceRecogPatches || g_cfg.enableNpcDynamicRadiusPatch) {
                     if (!InstallAllEnginePatches()) {
                         g_enginePatchRetryPending = true;
                         g_lastEnginePatchRetryMs = GetTickCount();
@@ -4455,6 +4511,10 @@ static void ScriptMain() {
             vh::scriptWait(static_cast<DWORD>(g_cfg.tickMs));
         }
         if (!g_cfg.enabled) continue;
+        static LARGE_INTEGER s_qpcFreq{};
+        if (s_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&s_qpcFreq);
+        LARGE_INTEGER qpcTickStart{};
+        QueryPerformanceCounter(&qpcTickStart);
         lastScanMs = GetTickCount();
         fast_mem::BeginTick(lastScanMs);
 
@@ -4585,16 +4645,30 @@ static void ScriptMain() {
                 continue;
             }
             bool preCop = false;
-            if (reportingBlocked && !hasC4AFast && !g_track[i].attachedByMod &&
-                g_fnGetLawComp && g_fnIsPedACop) {
+            bool preCopKnown = false;
+            if (g_fnGetLawComp && g_fnIsPedACop) {
                 void* lawCompFast = g_fnGetLawComp(rawSlot);
-                if (!(lawCompFast && g_fnIsPedACop(lawCompFast, 0))) {
-                    if (i < 1024u) {
-                        g_slotArmedFirearm[i].store(false, std::memory_order_relaxed);
-                    }
+                preCop = (lawCompFast && g_fnIsPedACop(lawCompFast, 0));
+                preCopKnown = true;
+            }
+            if (reportingBlocked && !hasC4AFast && !g_track[i].attachedByMod && preCopKnown && !preCop) {
+                if (i < 1024u) {
+                    g_slotArmedFirearm[i].store(false, std::memory_order_relaxed);
+                }
+                continue;
+            }
+
+            // Zero-native memory position read + 120m distance gate for innocent ambient peds.
+            float pos[3] = {};
+            const bool gotFastPos = ReadEntityWorldPosFast(pedObj, pos);
+            if (!preCop && !hasC4AFast && !g_track[i].attachedByMod && hasPlayerPos && gotFastPos) {
+                const float pdx = pos[0] - playerPos[0];
+                const float pdy = pos[1] - playerPos[1];
+                const float pdz = pos[2] - playerPos[2];
+                if ((pdx * pdx + pdy * pdy + pdz * pdz) > (120.0f * 120.0f)) {
+                    if (i < 1024u) g_slotArmedFirearm[i].store(false, std::memory_order_relaxed);
                     continue;
                 }
-                preCop = true;
             }
 
             EntityRef ref{0, 0};
@@ -4602,31 +4676,57 @@ static void ScriptMain() {
             if (!ref.Valid()) continue;
             if (ref == playerPed) continue;
             if (secondaryPed.Valid() && ref == secondaryPed) continue;
-            if (!DoesEntityExist(ref)) continue;
             if (IsPedDeadOrDying(ref)) continue;
-            if (!hasC4AFast && IsPedStealthOrKnockedOut(ref)) continue;
-            if (IsPedAPlayer(ref)) continue;
-            if (playerPed.Valid() && AreBothPedsInSameBuddyGroup(playerPed, ref)) {
-                if (secondaryRaw == 0) g_partnerRawSlot.store(rawSlot, std::memory_order_relaxed);
-                continue;
-            }
+
+            bool cop = preCopKnown ? preCop : IsPedACopFast(rawSlot, ref);
             uint32_t relCur = 0;
             bool relCurFetched = false;
-            if (playerRelGrp != 0) {
-                relCur = GetPedRelGroup(ref);
-                relCurFetched = true;
-                if (relCur == playerRelGrp) {
-                    if (secondaryRaw == 0) g_partnerRawSlot.store(rawSlot, std::memory_order_relaxed);
-                    continue;
+            if (cop) {
+                if (isScriptPed || entity_script_guard::IsScriptLockedPed(g_gameBase, rawSlot)) continue;
+            } else {
+                PedMetaCache& mc = g_pedMeta[i < 1024u ? i : 0u];
+                if (i < 1024u && mc.valid && mc.ref == ref) {
+                    if (mc.sameBuddy) {
+                        if (secondaryRaw == 0) g_partnerRawSlot.store(rawSlot, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!mc.isHuman) continue;
+                    if ((now - mc.relStampMs) >= 4000u) {
+                        mc.relCur = GetPedRelGroup(ref);
+                        mc.relStampMs = now;
+                    }
+                    relCur = mc.relCur;
+                    relCurFetched = true;
+                    if (playerRelGrp != 0 && relCur == playerRelGrp) {
+                        if (secondaryRaw == 0) g_partnerRawSlot.store(rawSlot, std::memory_order_relaxed);
+                        continue;
+                    }
+                } else {
+                    const bool sameBuddy = playerPed.Valid() && AreBothPedsInSameBuddyGroup(playerPed, ref);
+                    const bool isHuman   = sameBuddy ? true : IsPedHuman(ref);
+                    relCur = (sameBuddy || !isHuman) ? 0u : GetPedRelGroup(ref);
+                    relCurFetched = (!sameBuddy && isHuman);
+                    if (i < 1024u) {
+                        mc.ref        = ref;
+                        mc.valid      = 1;
+                        mc.sameBuddy  = sameBuddy ? 1 : 0;
+                        mc.isHuman    = isHuman ? 1 : 0;
+                        mc.relCur     = relCur;
+                        mc.relStampMs = now;
+                    }
+                    if (sameBuddy) {
+                        if (secondaryRaw == 0) g_partnerRawSlot.store(rawSlot, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!isHuman) continue;
+                    if (playerRelGrp != 0 && relCur == playerRelGrp) {
+                        if (secondaryRaw == 0) g_partnerRawSlot.store(rawSlot, std::memory_order_relaxed);
+                        continue;
+                    }
                 }
             }
 
-            bool cop = preCop || IsPedACopFast(rawSlot, ref);
-            if (cop && (isScriptPed || entity_script_guard::IsScriptLockedPed(g_gameBase, rawSlot))) continue;
-            if (!cop && !IsPedHuman(ref)) continue;
-
-            float pos[3] = {};
-            if (!GetEntityCoords(ref, pos)) continue;
+            if (!gotFastPos && !GetEntityCoords(ref, pos)) continue;
 
             seenSlot[i] = 1;
 
@@ -4649,12 +4749,19 @@ static void ScriptMain() {
                 continue;
             }
 
-            if (g_cfg.reportMelee && i < MAX_SLOTS) {
-                UpdatePedHealthTrack(g_hpTrack[i], ref, GetEntityHealth(ref), now);
+            if (!reportingBlocked && g_cfg.reportMelee && g_cfg.meleeMinDamage > 0 && i < MAX_SLOTS) {
+                bool nearPlayer = true;
+                if (hasPlayerPos) {
+                    float pdx = pos[0] - playerPos[0], pdy = pos[1] - playerPos[1], pdz = pos[2] - playerPos[2];
+                    nearPlayer = (pdx * pdx + pdy * pdy + pdz * pdz) <= (100.0f * 100.0f);
+                }
+                if (nearPlayer) {
+                    UpdatePedHealthTrack(g_hpTrack[i], ref, GetEntityHealth(ref), now);
+                }
             }
 
             s.relCur = relCurFetched ? relCur : GetPedRelGroup(ref);
-            s.relDef = GetPedRelGroupDefault(ref);
+            s.relDef = 0; // fetched lazily only when a crime triggers witness filtering
             s.hasC4A = hasC4AFast;
             bool armedChecked = false;
             bool armedFirearm = false;
@@ -4679,7 +4786,7 @@ static void ScriptMain() {
             // Detect verified criminal behavior (gunfire, carjack, or confirmed on-foot melee assault)
             CrimeKind ck = CRIME_NONE;
             bool activeMelee = false;
-            if (!reportingBlocked && !s.isScriptPed && !IsPedStealthOrKnockedOut(ref)) {
+            if (!reportingBlocked && !s.isScriptPed) {
                 if (g_cfg.reportShooting && IsPedShooting(ref)) {
                     ck = CRIME_SHOOTING;
                 } else if (g_cfg.reportCarjack && IsPedJacking(ref)) {
@@ -4773,6 +4880,9 @@ static void ScriptMain() {
                 tr.meleeFirstSeenMs = 0;
                 tr.meleeTicks = 0;
             }
+            if (ck != CRIME_NONE && IsPedStealthOrKnockedOut(ref)) {
+                ck = CRIME_NONE;
+            }
             s.crime = ck;
             if (ck != CRIME_NONE) ++nCriminals;
 
@@ -4850,6 +4960,8 @@ static void ScriptMain() {
         const float gunWitSq = g_cfg.gunWitnessRadius * g_cfg.gunWitnessRadius;
         const float copSkipSq = g_cfg.skipIfCopWithin * g_cfg.skipIfCopWithin;
 
+        LARGE_INTEGER qpcAfterScan{};
+        QueryPerformanceCounter(&qpcAfterScan);
         bool triggeredReportThisTick = false;
         bool anyScannerPreArmThisTick = false;
         ULONGLONG now64 = GetTickCount64();
@@ -5148,10 +5260,12 @@ static void ScriptMain() {
             float witMinD2 = 999.0f * 999.0f;
             bool copRightHere = false;
             const int32_t crimInterior = (g_cfg.witnessRequireLos != 0) ? GetInteriorFromEntity(crim.ref) : 0;
+            if (crim.relDef == 0) crim.relDef = GetPedRelGroupDefault(crim.ref);
+            const bool crimNonCivDef = !IsCivilianRelGroup(crim.relDef);
 
             for (int wi = 0; wi < nSnaps; ++wi) {
                 if (wi == ci) continue;
-                const PedSnap& w = g_snaps[wi];
+                PedSnap& w = g_snaps[wi];
                 float dx = w.x - crim.x, dy = w.y - crim.y, dz = w.z - crim.z;
                 float d2 = dx * dx + dy * dy + dz * dz;
 
@@ -5165,9 +5279,12 @@ static void ScriptMain() {
                 ++witInRange;
                 if (d2 < witMinD2) witMinD2 = d2;
 
-                // Exclude fellow gang/faction allies, script peds, and other active criminals.
-                if (w.isScriptPed || w.crime != CRIME_NONE) continue;
-                if (!IsCivilianRelGroup(crim.relDef) && (w.relDef == crim.relDef || w.relCur == crim.relDef)) { ++witRelSkip; continue; }
+                // Exclude fellow gang/faction allies, script peds, knocked-out peds, and other active criminals.
+                if (w.isScriptPed || w.crime != CRIME_NONE || IsPedStealthOrKnockedOut(w.ref)) continue;
+                if (crimNonCivDef) {
+                    if (w.relDef == 0) w.relDef = GetPedRelGroupDefault(w.ref);
+                    if (w.relDef == crim.relDef || w.relCur == crim.relDef) { ++witRelSkip; continue; }
+                }
                 if (!IsCivilianRelGroup(crim.relCur) && (w.relCur == crim.relCur)) { ++witRelSkip; continue; }
                 if (g_cfg.witnessRequireLos != 0) {
                     if (witnessCount >= 4) continue;
@@ -5426,11 +5543,27 @@ static void ScriptMain() {
             }
         }
 
+        LARGE_INTEGER qpcAfterCrime{};
+        QueryPerformanceCounter(&qpcAfterCrime);
         MaintainInitialCopSpotHold(nSnaps, now);
         MaintainWantedZoneBlips(nSnaps, now);
         SampleActiveIncidentRadiiDiag(playerRaw, playerPed, nSnaps, now);
         SuppressNativeNpcCrimeSceneBlips(playerWL, now);
         MaintainScannerAudio(now64, (activeLawZones > 0) || triggeredReportThisTick || anyScannerPreArmThisTick);
+
+        LARGE_INTEGER qpcTickEnd{};
+        QueryPerformanceCounter(&qpcTickEnd);
+        if (s_qpcFreq.QuadPart > 0) {
+            const double invFreqMs = 1000.0 / static_cast<double>(s_qpcFreq.QuadPart);
+            const double totalMs   = static_cast<double>(qpcTickEnd.QuadPart - qpcTickStart.QuadPart) * invFreqMs;
+            if (totalMs >= 15.0) {
+                const double scanMs  = static_cast<double>(qpcAfterScan.QuadPart  - qpcTickStart.QuadPart) * invFreqMs;
+                const double crimeMs = static_cast<double>(qpcAfterCrime.QuadPart - qpcAfterScan.QuadPart) * invFreqMs;
+                const double postMs  = static_cast<double>(qpcTickEnd.QuadPart    - qpcAfterCrime.QuadPart) * invFreqMs;
+                Log(1, "[SLOW-TICK] total=%.1fms (scan=%.1f crime=%.1f post=%.1f) peds=%d cops=%d lawZones=%d blocked=%d",
+                    totalMs, scanMs, crimeMs, postMs, nSnaps, nCops, activeLawZones, reportingBlocked ? 1 : 0);
+            }
+        }
 
         if ((!loggedFirstPeds && nSnaps > 0) || (now - lastStatsLog) >= 15000) {
             if (nSnaps > 0) loggedFirstPeds = true;
@@ -5470,6 +5603,7 @@ BOOL WINAPI DllMain(HMODULE hMod, DWORD reason, LPVOID) {
 
         g_fnResolve       = reinterpret_cast<FnResolveEntity>(g_gameBase + RVA_RESOLVE_ENTITY);
         g_fnBuildRef      = reinterpret_cast<FnBuildEntityRef>(g_gameBase + RVA_BUILD_ENTITY_REF);
+        g_fnConvertPos    = reinterpret_cast<FnConvertPos>(g_gameBase + RVA_CONVERT_POS);
         g_fnGetLawComp    = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_LAW_COMP);
         g_fnIsPedACop         = reinterpret_cast<FnIsPedACopEng>(g_gameBase + RVA_IS_PED_A_COP);
         g_fnIsLocalPlayer     = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_LOCAL_PLAYER);

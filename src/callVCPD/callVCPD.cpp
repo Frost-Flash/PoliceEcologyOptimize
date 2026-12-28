@@ -153,6 +153,8 @@ static constexpr uintptr_t RVA_CFIRE_ARRAY         = 0x0AB83ED0;
 static constexpr uintptr_t RVA_CFIRE_BITMASK       = 0x0AB83ED8;
 static constexpr uintptr_t RVA_CFIRE_CAP           = 0x0AB83EF0;
 static constexpr uintptr_t RVA_PATHFIND_PTR        = 0x0A9E88C0ULL;
+static constexpr uintptr_t RVA_GET_EMERGENCY_SIREN_COMP = 0x04E9DBE0ULL;
+static constexpr uintptr_t RVA_GET_SIREN_FLAG_COMP      = 0x04E24670ULL;
 
 static constexpr uint64_t N_PLAYER_PED_ID                      = 0x6471F11FF69D8A77ULL;
 static constexpr uint64_t N_SECONDARY_PLAYER_PED               = 0xDA47D31E9BE29968ULL;
@@ -183,6 +185,7 @@ static constexpr uint64_t N_IS_PED_A_COP                       = 0xCC532654BF7AE
 static constexpr uint64_t N_IS_PED_HUMAN                       = 0x566D8862467FF9E2ULL;
 static constexpr uint64_t N_GET_PED_REL_GROUP_DEF              = 0xE84E1C71BD022F0FULL;
 static constexpr uint64_t N_IS_ENTITY_ON_FIRE                  = 0x31DA83C1E4283C8EULL;
+static constexpr uint64_t N_START_ENTITY_FIRE                  = 0x5BB297DD3B238BE7ULL;
 static constexpr uint64_t N_STOP_ENTITY_FIRE                   = 0x3BF3E1677C6F8AE2ULL;
 static constexpr uint64_t N_STOP_FIRE_IN_RANGE                 = 0x42BDE8F724C70DB8ULL;
 static constexpr uint64_t N_GET_NUMBER_OF_FIRES_IN_RANGE       = 0x0519E1F7069E8439ULL;
@@ -208,6 +211,7 @@ static constexpr uint64_t N_CLEAR_CRIME_RECORD_FOR_PED         = 0xDE5E897C76041
 static constexpr uint64_t N_DELETE_INCIDENT                    = 0x9551F511A302F0F2ULL;
 static constexpr uint64_t N_IS_INCIDENT_VALID                  = 0x2BEDDB95C60D4E45ULL;
 static constexpr uint64_t N_SET_INCIDENT_DISPATCH_ENABLED      = 0x37C62CA51CFFFBFFULL;
+static constexpr uint64_t N_CREATE_INCIDENT_FOR_ENTITY_FIRE    = 0x3C94A39B6A9AEF07ULL;
 static constexpr uint64_t N_CREATE_INCIDENT_WITH_PED           = 0x4E6568CC610F8304ULL;
 static constexpr uint64_t N_IS_PED_IN_ANY_VEHICLE              = 0xE2DA35F466854298ULL;
 static constexpr uint64_t N_GET_VEHICLE_PED_IS_IN              = 0xE5D157829F6B52FEULL;
@@ -216,6 +220,10 @@ static constexpr uint64_t N_GET_CLOSEST_VEHICLE_NODE_HEADING   = 0x34DBCCABDC300
 static constexpr uint64_t N_SET_VEHICLE_SIREN                  = 0xBF8DB1700AE93DC1ULL;
 static constexpr uint64_t N_SET_VEHICLE_ACT_AS_IF_SIREN_ON     = 0x313396396BBC68B5ULL;
 static constexpr uint64_t N_SET_VEHICLE_SPECIAL_LIGHTS         = 0x1B9107B9A2DDFF65ULL;
+static constexpr uint64_t N_SET_EMERGENCY_VEHICLE_SIREN_STATE  = 0x23E82748BCEE97B8ULL;
+static constexpr uint64_t N_IS_VEHICLE_SIREN_ON                = 0x2BD8340A7E0612F6ULL;
+static constexpr uint64_t N_IS_VEHICLE_SIREN_AUDIO_ON          = 0xC32047AEEAF9E21BULL;
+static constexpr uint64_t N_IS_VEHICLE_IN_SIREN_STATE          = 0x72108D977846C5D0ULL;
 static constexpr uint64_t N_SET_VEHICLE_HAS_MUTED_SIRENS       = 0xA8F21F3C1960BF50ULL;
 static constexpr uint64_t N_SET_SIREN_WITH_NO_DRIVER           = 0x4691430DE010F97CULL;
 static constexpr uint64_t N_SET_SIREN_BYPASS_MP_DRIVER_CHECK   = 0x04D0F85B323D4C0BULL;
@@ -634,6 +642,17 @@ static inline bool NativeIsControlJustPressed(int padIndex, uint32_t controlHash
     return r && (r[0] & 0xFF) != 0;
 }
 
+static inline void NativeStartEntityFire(const EntityRef& e, float intensity = 0.0f,
+                                         int32_t p2 = 0, int32_t p3 = 0) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_START_ENTITY_FIRE);
+    PushEntity(e);
+    PushFloat(intensity);
+    PushInt(p2);
+    PushInt(p3);
+    vh::nativeCall();
+}
+
 static inline void NativeStopEntityFire(const EntityRef& e) {
     if (!e.Valid()) return;
     vh::nativeInit(N_STOP_ENTITY_FIRE);
@@ -739,6 +758,41 @@ static inline bool NativeGetClosestVehicleNodeWithHeading(const Vec3& nearPos, V
     return ok;
 }
 
+static inline void NativeSetEmergencyVehicleSirenState(const EntityRef& veh, int state, int mode = 0, int param3 = 0) {
+    if (!veh.Valid()) return;
+    vh::nativeInit(N_SET_EMERGENCY_VEHICLE_SIREN_STATE);
+    PushEntity(veh);
+    PushInt(state);
+    PushInt(mode);
+    PushInt(param3);
+    vh::nativeCall();
+}
+
+static inline bool NativeIsVehicleSirenOn(const EntityRef& veh) {
+    if (!veh.Valid()) return false;
+    vh::nativeInit(N_IS_VEHICLE_SIREN_ON);
+    PushEntity(veh);
+    uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+
+static inline bool NativeIsVehicleSirenAudioOn(const EntityRef& veh) {
+    if (!veh.Valid()) return false;
+    vh::nativeInit(N_IS_VEHICLE_SIREN_AUDIO_ON);
+    PushEntity(veh);
+    uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+
+static inline bool NativeIsVehicleInSirenState(const EntityRef& veh, bool flag) {
+    if (!veh.Valid()) return false;
+    vh::nativeInit(N_IS_VEHICLE_IN_SIREN_STATE);
+    PushEntity(veh);
+    PushBool(flag);
+    uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+
 static inline void NativeSetVehicleSiren(const EntityRef& veh, bool on, bool sound = true) {
     if (!veh.Valid()) return;
     vh::nativeInit(N_SET_VEHICLE_ACT_AS_IF_SIREN_ON);
@@ -755,6 +809,8 @@ static inline void NativeSetVehicleSiren(const EntityRef& veh, bool on, bool sou
     PushEntity(veh);
     PushBool(on);
     vh::nativeCall();
+
+    NativeSetEmergencyVehicleSirenState(veh, on ? (sound ? 3 : 2) : 0, 0, 0);
 
     vh::nativeInit(N_SET_VEHICLE_HAS_MUTED_SIRENS);
     PushEntity(veh);
@@ -873,6 +929,17 @@ static inline void NativeSetEntityAsMissionEntity(const EntityRef& e, bool p1 = 
     vh::nativeCall();
 }
 
+static inline int32_t NativeCreateIncidentForEntityFire(const EntityRef& e,
+                                                        int32_t p1 = 0, uint32_t p2 = 0) {
+    if (!e.Valid()) return -1;
+    vh::nativeInit(N_CREATE_INCIDENT_FOR_ENTITY_FIRE);
+    PushEntity(e);
+    PushInt(p1);
+    vh::nativePush64(static_cast<uint64_t>(p2));
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int32_t>(r[0]) : -1;
+}
+
 static inline int32_t NativeCreateIncidentWithPed(const EntityRef& ped) {
     if (!ped.Valid()) return -1;
     vh::nativeInit(N_CREATE_INCIDENT_WITH_PED);
@@ -932,6 +999,9 @@ static void MakeVirtualAnchorStealth(const EntityRef& e, bool invincible = true)
 static void DestroyVirtualAnchor(EntityRef& e) {
     if (!e.Valid()) return;
     if (DoesEntityExist(e)) {
+        if (NativeIsEntityOnFire(e)) {
+            NativeStopEntityFire(e);
+        }
         NativeSetEntityAsMissionEntity(e, true, true);
 
         EntityRef tmp = e;
@@ -975,6 +1045,7 @@ static bool ValidateGameTimestamp(uintptr_t base, uint32_t& outTs) {
 }
 
 static void Log(const char* fmt, ...) {
+    if (!g_logFile && !vh::logLine) return;
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -1149,6 +1220,8 @@ static FnFindIncById          g_fnFindIncById       = nullptr;
 static FnGetIncEntities       g_fnGetIncEntities    = nullptr;
 using FnGetPedInjuryComp = void* (*)(uint32_t handle);
 static FnGetPedInjuryComp     g_fnGetPedInjuryComp  = nullptr;
+static FnGetPedInjuryComp     g_fnGetEmergSirenComp = nullptr;
+static FnGetPedInjuryComp     g_fnGetSirenFlagComp  = nullptr;
 static bc_scanner::Controller g_scanner;
 static game_lang::Tracker     g_lang;
 
@@ -1189,6 +1262,8 @@ static void InitEnginePointers() {
     g_fnAttachC40         = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C40);
     g_fnGetIncident       = reinterpret_cast<FnGetPedIncident>(g_gameBase + RVA_GET_PED_INCIDENT);
     g_fnGetPedInjuryComp  = reinterpret_cast<FnGetPedInjuryComp>(g_gameBase + RVA_GET_PED_INJURY_COMP);
+    g_fnGetEmergSirenComp = reinterpret_cast<FnGetPedInjuryComp>(g_gameBase + RVA_GET_EMERGENCY_SIREN_COMP);
+    g_fnGetSirenFlagComp  = reinterpret_cast<FnGetPedInjuryComp>(g_gameBase + RVA_GET_SIREN_FLAG_COMP);
     g_fnRaiseWanted       = reinterpret_cast<FnRaiseWanted>(g_gameBase + RVA_RAISE_WANTED);
     g_fnClearWanted       = reinterpret_cast<FnClearWanted>(g_gameBase + RVA_CLEAR_WANTED);
     g_fnThreshold         = reinterpret_cast<FnWantedThreshold>(g_gameBase + RVA_WANTED_THRESHOLD);
@@ -1563,7 +1638,10 @@ namespace ems911 {
         ULONGLONG stalledSinceMs  = 0;
         ULONGLONG anchorRemovedMs = 0;
         ULONGLONG noEmergUntilMs  = 0;
+        ULONGLONG lastFireKeepMs  = 0;
+        ULONGLONG lastFirePollMs  = 0;
         bool      hasAccelerated  = false;
+        bool      keepBurning     = false;
     };
 
     static constexpr uint64_t MODEL_FIRE_ENGINE        = 0x9F174535F0776A5BULL;
@@ -1604,13 +1682,17 @@ namespace ems911 {
         ULONGLONG targetStartMs  = 0;
         ULONGLONG lastSuppressMs = 0;
         ULONGLONG sceneQuietMs   = 0;
-        ULONGLONG lastDiagMs      = 0;
-        ULONGLONG noEmergUntilMs  = 0;
-        bool      lightsRefreshed = false;
+        ULONGLONG lastDiagMs         = 0;
+        ULONGLONG lastSirenRefreshMs = 0;
+        ULONGLONG noEmergUntilMs     = 0;
+        bool      lightsRefreshed    = false;
     };
 
     static PoliceState     g_police{};
+#if 0
     static FireEngineState g_fire{};
+#endif
+    static IncidentState   g_fireInc{};
     static IncidentState   g_med{};
 
     static inline float DistSq3(const Vec3& a, const Vec3& b) {
@@ -1654,7 +1736,8 @@ namespace ems911 {
                 float timer = 0.0f;
                 if (!SafeReadT(entry + 0x44, active) || active != 1) continue;
                 if (!SafeReadT(entry + 0x2C, timer)) continue;
-                if (std::isfinite(timer) && timer > 0.25f && timer < 600.0f) {
+                if (std::isfinite(timer) && timer > 0.25f && timer < 600.0f &&
+                    fast_mem::IsWritable(entry + 0x2C, sizeof(float))) {
                     *reinterpret_cast<float*>(entry + 0x2C) = 0.0f;
                     ++zeroedCount;
                     if (timer > maxTimer) maxTimer = timer;
@@ -1697,7 +1780,7 @@ namespace ems911 {
 
     static void LogIncidentDiag(const char* tag, int32_t incId, ULONGLONG elapsedMs,
                                 const Vec3* targetPos = nullptr) {
-        if (!g_buildVerified || !g_fnFindIncById || incId < 0) return;
+        if (!g_cfg.debug || !g_buildVerified || !g_fnFindIncById || incId < 0) return;
         void* inc = g_fnFindIncById(incId);
         uintptr_t p = reinterpret_cast<uintptr_t>(inc);
         if (p <= 0x10000) {
@@ -1775,20 +1858,32 @@ namespace ems911 {
     }
 
     static bool HasActiveDispatch() {
-        return g_police.active || g_fire.active || g_med.active;
-    }
-
-    static bool IsOurFireCrew(const EntityRef& ref) {
-        if (!ref.Valid()) return false;
-        for (int i = 0; i < g_fire.crewCount && i < MAX_FIRE_CREW; ++i) {
-            if (g_fire.crew[i].Valid() && g_fire.crew[i] == ref) return true;
-        }
-        return false;
+        return g_police.active || g_fireInc.active || g_med.active;
     }
 
     static bool IsOurVirtualAnchor(const EntityRef& ref) {
-        return (g_police.anchorRef.Valid() && ref == g_police.anchorRef) ||
-               (g_med.anchorRef.Valid()    && ref == g_med.anchorRef);
+        return (g_police.anchorRef.Valid()  && ref == g_police.anchorRef) ||
+               (g_fireInc.anchorRef.Valid() && ref == g_fireInc.anchorRef) ||
+               (g_med.anchorRef.Valid()     && ref == g_med.anchorRef);
+    }
+
+    static Vec3 ComputeBuriedAnchorPos(const Vec3& basePos, bool forFire = false) {
+        if (forFire) {
+            // Bury ~2.6m underground so flame VFX stays hidden beneath road surface,
+            // while clamping >= 1.2m above sea level so coastal water does not extinguish it.
+            float anchorZ = basePos.z - 2.6f;
+            if (anchorZ < 1.2f) {
+                anchorZ = (basePos.z >= 1.2f) ? 1.2f : basePos.z;
+            }
+            return Vec3{ basePos.x, basePos.y, anchorZ };
+        }
+        float anchorZ = basePos.z + g_cfg.anchor_z_offset;
+        if (basePos.z >= 2.5f && anchorZ < 0.5f) {
+            anchorZ = 0.5f;
+        } else if (basePos.z < 2.5f && anchorZ < basePos.z - 2.0f) {
+            anchorZ = basePos.z - 2.0f;
+        }
+        return Vec3{ basePos.x, basePos.y, anchorZ };
     }
 
     static void CopyAnchorJurisdictionFromPlayer(uint32_t anchorHandle, uint32_t playerHandle) {
@@ -1865,6 +1960,7 @@ namespace ems911 {
         return true;
     }
 
+#if 0
     static uintptr_t FindNearestActiveCFire(const Vec3& center, float maxRadius, float& outBestD2) {
         outBestD2 = maxRadius * maxRadius + 1.0f;
         uint64_t cap = 0;
@@ -1899,6 +1995,7 @@ namespace ems911 {
         }
         return bestFire;
     }
+#endif
 
     static void DispatchPolice(ULONGLONG now) {
         if (!g_buildVerified || !vh::spawnPed || !g_fnResolve || !g_fnReportInit ||
@@ -2076,13 +2173,13 @@ namespace ems911 {
     static void MaintainPolice(ULONGLONG now) {
         if (!g_police.active) return;
 
-        if (g_police.anchorRef.Valid() && DoesEntityExist(g_police.anchorRef)) {
-            MakeVirtualAnchorStealth(g_police.anchorRef, true);
-        }
-
         const ULONGLONG elapsed = now - g_police.dispatchedMs;
         if ((now - g_police.lastPollMs) < 500ULL) return;
         g_police.lastPollMs = now;
+
+        if (g_police.anchorRef.Valid() && DoesEntityExist(g_police.anchorRef)) {
+            MakeVirtualAnchorStealth(g_police.anchorRef, true);
+        }
 
         if (g_police.incidentId < 0 && g_fnGetIncident && g_police.anchorHandle != 0) {
             void* inc = g_fnGetIncident(g_police.anchorHandle, 0, 0);
@@ -2153,6 +2250,7 @@ namespace ems911 {
         }
     }
 
+#if 0 // Legacy manual 4-seat fire engine temporarily disabled for pure native fire incident test
     static bool ReadPathNodeInfo(uintptr_t pathFind, uint32_t nodeId, Vec3& outPos,
                                  uint16_t& outMyRegion, int16_t& outFirstLink, uint8_t& outNumLinks) {
         if (nodeId == 0 || nodeId == 0xFFFFFFFFu) return false;
@@ -2201,6 +2299,7 @@ namespace ems911 {
 
         uintptr_t pathFind = 0;
         if (!SafeReadT(g_gameBase + RVA_PATHFIND_PTR, pathFind) || pathFind <= 0x10000ULL) {
+            Log("callVCPD [911:fire:nav]: failed pathFind=0x%llX", (unsigned long long)pathFind);
             return false;
         }
 
@@ -2227,7 +2326,10 @@ namespace ems911 {
             }
         }
         if (destNodeId == 0) {
-            if (fallbackDestId == 0) return false;
+            if (fallbackDestId == 0) {
+                Log("callVCPD [911:fire:nav]: failed destNodeId=0 near (%.1f,%.1f,%.1f)", parkPos.x, parkPos.y, parkPos.z);
+                return false;
+            }
             destNodeId = fallbackDestId;
             destPos    = fallbackDestPos;
         }
@@ -2347,7 +2449,15 @@ namespace ems911 {
 
             int winIdx = pickBand(150.0f, 230.0f);
             if (winIdx < 0) winIdx = pickBand(120.0f, 260.0f);
-            if (winIdx < 0) return false;
+            if (winIdx < 0) {
+                float maxD = 0.0f;
+                for (int i = 0; i < count; ++i) {
+                    if (nodes[i].settled && nodes[i].dist > maxD) maxD = nodes[i].dist;
+                }
+                Log("callVCPD [911:fire:nav]: no cand reqBwd=%d count=%d maxD=%.1fm destId=0x%08X",
+                    requireBackwardLanes ? 1 : 0, count, maxD, destNodeId);
+                return false;
+            }
 
             const NodeRec& win = nodes[winIdx];
             Vec3 nextPos = destPos;
@@ -2550,6 +2660,37 @@ namespace ems911 {
         Log("callVCPD [911:fire]: unit released (%s)", reason ? reason : "?");
     }
 
+    static void LogFireSirenDiag(const char* tag, const EntityRef& veh) {
+        if (!g_cfg.debug || !veh.Valid() || !DoesEntityExist(veh)) return;
+        const int sirenOn = NativeIsVehicleSirenOn(veh) ? 1 : 0;
+        const int audioOn = NativeIsVehicleSirenAudioOn(veh) ? 1 : 0;
+        const int inSt0   = NativeIsVehicleInSirenState(veh, false) ? 1 : 0;
+        const int inSt1   = NativeIsVehicleInSirenState(veh, true) ? 1 : 0;
+        uintptr_t emergComp = 0;
+        uint8_t b60 = 0;
+        uintptr_t flagComp = 0;
+        uint32_t f18 = 0;
+        if (g_fnResolve) {
+            EntityRef copy = veh;
+            uintptr_t vehObj = g_fnResolve(&copy);
+            uint32_t entId = 0;
+            if (vehObj > 0x10000ULL && SafeReadT(vehObj + 0x9CULL, entId) && entId != 0) {
+                if (g_fnGetEmergSirenComp) {
+                    emergComp = reinterpret_cast<uintptr_t>(g_fnGetEmergSirenComp(entId));
+                    if (emergComp > 0x10000ULL) SafeReadT(emergComp + 0x60ULL, b60);
+                }
+                if (g_fnGetSirenFlagComp) {
+                    flagComp = reinterpret_cast<uintptr_t>(g_fnGetSirenFlagComp(entId));
+                    if (flagComp > 0x10000ULL) SafeReadT(flagComp + 0x18ULL, f18);
+                }
+            }
+        }
+        Log("callVCPD [911:fire:siren:%s] sirenOn=%d audioOn=%d inSt0=%d inSt1=%d emergComp=0x%llX b60=0x%02X st=%u flagComp=0x%llX f18=0x%08X",
+            tag ? tag : "?", sirenOn, audioOn, inSt0, inSt1,
+            (unsigned long long)emergComp, (unsigned)b60, (unsigned)((b60 >> 3) & 7u),
+            (unsigned long long)flagComp, (unsigned)f18);
+    }
+
     static void DispatchFire(ULONGLONG now) {
         if (!vh::spawnVehicle || !vh::spawnPed || !g_buildVerified) {
             Log("callVCPD [911:fire]: spawnVehicle/spawnPed unavailable");
@@ -2672,6 +2813,7 @@ namespace ems911 {
         }
 
         NativeSetVehicleSiren(truckRef, true, true);
+        LogFireSirenDiag("after_spawn", truckRef);
         NativeTaskVehicleDriveToCoord(spawnedCrew[0], truckRef, parkPos,
                                       28.0f, DRIVING_STYLE_EMERGENCY, 10.0f);
         NativeSetVehicleForwardSpeed(truckRef, 5.0f);
@@ -2743,6 +2885,12 @@ namespace ems911 {
             if (!g_fire.lightsRefreshed && phaseElapsed >= 1500ULL) {
                 NativeSetVehicleSiren(g_fire.truckRef, true, true);
                 g_fire.lightsRefreshed = true;
+                g_fire.lastSirenRefreshMs = now;
+                LogFireSirenDiag("refresh_1500ms", g_fire.truckRef);
+            } else if (g_fire.lightsRefreshed && !NativeIsVehicleSirenOn(g_fire.truckRef) && (now - g_fire.lastSirenRefreshMs) >= 2000ULL) {
+                NativeSetVehicleSiren(g_fire.truckRef, true, true);
+                g_fire.lastSirenRefreshMs = now;
+                LogFireSirenDiag("reapply_off", g_fire.truckRef);
             }
             if (dCall <= 22.0f || dPark <= 14.0f ||
                 (dCall <= 30.0f && spd < 0.8f && phaseElapsed >= 8000ULL)) {
@@ -2791,8 +2939,10 @@ namespace ems911 {
             }
             if ((now - g_fire.lastDiagMs) >= 5000ULL) {
                 g_fire.lastDiagMs = now;
-                Log("callVCPD [911:fire:diag] phase=en_route dCall=%.1fm dPark=%.1fm spd=%.1f crew=%d",
-                    dCall, dPark, spd, aliveCrew);
+                Log("callVCPD [911:fire:diag] phase=en_route dCall=%.1fm dPark=%.1fm spd=%.1f crew=%d sirenOn=%d audioOn=%d",
+                    dCall, dPark, spd, aliveCrew,
+                    NativeIsVehicleSirenOn(g_fire.truckRef) ? 1 : 0,
+                    NativeIsVehicleSirenAudioOn(g_fire.truckRef) ? 1 : 0);
             }
             return;
         }
@@ -2915,6 +3065,110 @@ namespace ems911 {
             }
         }
     }
+#endif
+
+    static void DispatchFireNative(ULONGLONG now) {
+        EntityRef player = GetPlayerPed();
+        if (!player.Valid() || !DoesEntityExist(player) || !g_buildVerified) {
+            g_fireInc.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        const Vec3 playerPos = NativeGetEntityCoords(player);
+        const float maxR = g_cfg.emergency_scan_radius;
+        const float maxR2 = maxR * maxR;
+
+        EntityCand cands[64];
+        int candCount = 0;
+
+        if (g_fnVehSpatialQuery && g_fnVehResolveEntry && g_fnBuildVehRef) {
+            void* spatialMgr = nullptr;
+            if (SafeReadT(g_gameBase + RVA_VEH_SPATIAL_MGR, spatialMgr) &&
+                reinterpret_cast<uintptr_t>(spatialMgr) > 0x10000) {
+                alignas(16) float pos4[4] = { playerPos.x, playerPos.y, playerPos.z, 0.0f };
+                static VehSpatialEntry s_entries[128];
+                int n = g_fnVehSpatialQuery(spatialMgr, pos4, maxR, s_entries, 128, false);
+                if (n > 128) n = 128;
+                for (int i = 0; i < n && candCount < 64; ++i) {
+                    if (s_entries[i].nodePtr <= 0x10000) continue;
+                    uintptr_t key = 0;
+                    if (!SafeReadT(s_entries[i].nodePtr - 0x6F4, key) || key == 0) continue;
+                    void* vehObj = g_fnVehResolveEntry(key);
+                    uintptr_t vehAddr = reinterpret_cast<uintptr_t>(vehObj);
+                    if (vehAddr <= 0x10000) continue;
+                    uint8_t etype = 0;
+                    if (!SafeReadT(vehAddr + 0x30, etype) || etype != 2) continue;
+                    EntityRef vRef{};
+                    g_fnBuildVehRef(vehObj, &vRef, 2);
+                    if (!vRef.Valid() || !DoesEntityExist(vRef)) continue;
+                    if (!NativeIsEntityOnFire(vRef)) continue;
+                    cands[candCount++] = { vRef, 0, s_entries[i].distSq, 0u, false };
+                }
+            }
+        }
+
+        PoolMeta pp{};
+        if (g_fnBuildRef && ReadPoolMeta(RVA_PED_POOL, pp)) {
+            const uint32_t limit = pp.count < 1024u ? pp.count : 1024u;
+            for (uint32_t i = 0; i < limit && candCount < 64; ++i) {
+                if (pp.flags > 0x10000ULL && pp.mask != 0) {
+                    uint32_t fl = 0;
+                    if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+                    if ((fl & pp.mask) != pp.mask) continue;
+                }
+                uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
+                uint32_t handle = 0;
+                if (!SafeReadT(pedObj + 0x9C, handle) || handle == 0) continue;
+                if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
+                if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
+                EntityRef pRef{};
+                g_fnBuildRef(reinterpret_cast<void*>(pedObj), &pRef, 2);
+                if (!pRef.Valid() || pRef == player || !DoesEntityExist(pRef) || IsOurVirtualAnchor(pRef)) continue;
+                if (!NativeIsEntityOnFire(pRef)) continue;
+                float d2 = DistSq3(NativeGetEntityCoords(pRef), playerPos);
+                if (d2 > maxR2) continue;
+                cands[candCount++] = { pRef, 1, d2, handle, false };
+            }
+        }
+
+        SortCandidates(cands, candCount);
+        if (candCount > 0) {
+            EnableEmergencyScannerAudio(now, 6000ULL, "pre_911_fire");
+        }
+        for (int i = 0; i < candCount; ++i) {
+            int32_t incId = NativeCreateIncidentForEntityFire(cands[i].ref, 0, 0);
+            if (incId < 0) {
+                Log("callVCPD [911:fire]: cand[%d] prio=%d dist=%.1fm rejected by CreateIncidentForEntityFire",
+                    i, cands[i].priority, std::sqrt(cands[i].distSq));
+                continue;
+            }
+            Vec3 rawPos = NativeGetEntityCoords(cands[i].ref);
+            Vec3 roadPos = rawPos;
+            float roadHd = 0.0f;
+            if (!NativeGetClosestVehicleNodeWithHeading(rawPos, roadPos, roadHd, 1)) {
+                roadPos = rawPos;
+            }
+            NativeSetIncidentDispatchEnabled(incId, true);
+            bool accel = (AccelerateIncidentResponse(incId, "fire") > 0);
+            g_fireInc = {};
+            g_fireInc.active         = true;
+            g_fireInc.incidentId     = incId;
+            g_fireInc.targetPos      = roadPos;
+            g_fireInc.dispatchedMs   = now;
+            g_fireInc.lastPollMs     = now;
+            g_fireInc.lastDiagMs     = now;
+            g_fireInc.lastImproveMs  = now;
+            g_fireInc.bestUnitDist   = 9999.0f;
+            g_fireInc.hasAccelerated = accel;
+            Log("callVCPD [911:fire]: native fire incident created incId=%d prio=%d dist=%.1fm",
+                incId, cands[i].priority, std::sqrt(cands[i].distSq));
+            LogIncidentDiag("fire", incId, 0, &g_fireInc.targetPos);
+            return;
+        }
+
+        // Require a real burning entity nearby; do not spawn synthetic fire anchors.
+        g_fireInc.noEmergUntilMs = now + 2500ULL;
+        Log("callVCPD [911:fire]: no real fire nearby (cands=%d, r=%.0fm)", candCount, maxR);
+    }
 
     static void DispatchMedical(ULONGLONG now) {
         EntityRef player = GetPlayerPed();
@@ -2982,7 +3236,8 @@ namespace ems911 {
                 uintptr_t compAddr = reinterpret_cast<uintptr_t>(injComp);
                 if (compAddr > 0x10000ULL) {
                     uint8_t fl16 = 0;
-                    if (SafeReadT(compAddr + 0x16ULL, fl16) && (fl16 & 0x10u) != 0) {
+                    if (SafeReadT(compAddr + 0x16ULL, fl16) && (fl16 & 0x10u) != 0 &&
+                        fast_mem::IsWritable(compAddr + 0x16ULL, sizeof(uint8_t))) {
                         *reinterpret_cast<uint8_t*>(compAddr + 0x16ULL) = static_cast<uint8_t>(fl16 & ~0x10u);
                         incId = NativeCreateIncidentWithPed(cands[i].ref);
                         Log("callVCPD [911:med]: cleared stale injury flag 0x10 on cand handle=0x%X dead=%d dist=%.1fm -> incId=%d",
@@ -3025,9 +3280,15 @@ namespace ems911 {
             return;
         }
 
-        // Virtual-anchor fallback for Medical (non-invincible dead stealth ped directly at player's feet)
+        // Virtual-anchor fallback for Medical (non-invincible dead stealth ped buried underground)
+        Vec3 anchorPos = ComputeBuriedAnchorPos(playerPos);
+        Vec3 roadPos = playerPos;
+        float roadHd = 0.0f;
+        if (!NativeGetClosestVehicleNodeWithHeading(playerPos, roadPos, roadHd, 1)) {
+            roadPos = playerPos;
+        }
         EntityRef anchorRef{};
-        if (SpawnAnchorPedAtPos(player, playerPos, /*invincible=*/false, anchorRef)) {
+        if (SpawnAnchorPedAtPos(player, anchorPos, /*invincible=*/false, anchorRef)) {
             NativeSetEntityHealth(anchorRef, 0);
             vh::scriptWait(50);
             if (g_stopRequested.load(std::memory_order_acquire) || !DoesEntityExist(anchorRef)) {
@@ -3049,7 +3310,7 @@ namespace ems911 {
                 g_med.active = true;
                 g_med.incidentId = incId;
                 g_med.anchorRef = anchorRef;
-                g_med.targetPos = playerPos;
+                g_med.targetPos = roadPos;
                 g_med.dispatchedMs = now;
                 g_med.lastPollMs = now;
                 g_med.lastDiagMs = now;
@@ -3060,8 +3321,8 @@ namespace ems911 {
                 g_med.anchorRemovedMs = 0;
                 g_med.noEmergUntilMs = 0;
                 g_med.hasAccelerated = accel;
-                Log("callVCPD [911:med]: virtual-anchor injury incident created at player feet incId=%d cands=%d pos=(%.1f,%.1f,%.1f)",
-                    incId, candCount, playerPos.x, playerPos.y, playerPos.z);
+                Log("callVCPD [911:med]: virtual-anchor injury incident created underground incId=%d cands=%d pos=(%.1f,%.1f,%.1f) anchorZ=%.1f",
+                    incId, candCount, playerPos.x, playerPos.y, playerPos.z, anchorPos.z);
                 LogIncidentDiag("med", incId, 0, &g_med.targetPos);
                 return;
             }
@@ -3087,17 +3348,43 @@ namespace ems911 {
         s.active = false;
         s.incidentId = -1;
         s.anchorRemovedMs = 0;
+        s.keepBurning = false;
     }
 
     static void MaintainIncident(IncidentState& s, ULONGLONG now, const char* tag) {
         if (!s.active) return;
-        if (s.anchorRef.Valid() && DoesEntityExist(s.anchorRef)) {
-            MakeVirtualAnchorStealth(s.anchorRef, false);
-        }
         const ULONGLONG elapsed = now - s.dispatchedMs;
+
+        // Fast 100ms fire-anchor keepalive (including during first 1500ms) so native
+        // CFireIncident never closes due to fire burnout or anchor death.
+        if (s.keepBurning && s.anchorRemovedMs == 0 && s.anchorRef.Valid() && DoesEntityExist(s.anchorRef)) {
+            if ((now - s.lastFirePollMs) >= 100ULL) {
+                s.lastFirePollMs = now;
+                int32_t maxHp = NativeGetEntityMaxHealth(s.anchorRef);
+                if (maxHp < 200) maxHp = 200;
+                NativeSetEntityHealth(s.anchorRef, maxHp);
+                if (!NativeIsEntityOnFire(s.anchorRef)) {
+                    NativeStartEntityFire(s.anchorRef, 0.0f, 0, 0);
+                    if (!NativeIsEntityOnFire(s.anchorRef)) {
+                        NativeStartEntityFire(s.anchorRef, 1.0f, 0, 1);
+                    }
+                    s.lastFireKeepMs = now;
+                    Log("callVCPD [911:%s]: re-ignited underground anchor (incId=%d elapsed=%llums onFire=%d)",
+                        tag, s.incidentId, static_cast<unsigned long long>(elapsed),
+                        NativeIsEntityOnFire(s.anchorRef) ? 1 : 0);
+                } else if ((now - s.lastFireKeepMs) >= 1500ULL) {
+                    NativeStartEntityFire(s.anchorRef, 0.0f, 0, 0);
+                    s.lastFireKeepMs = now;
+                }
+            }
+        }
+
         if (elapsed < 1500ULL) return;
         if ((now - s.lastPollMs) < 500ULL) return;
         s.lastPollMs = now;
+        if (s.anchorRef.Valid() && DoesEntityExist(s.anchorRef)) {
+            MakeVirtualAnchorStealth(s.anchorRef, s.keepBurning);
+        }
 
         if (s.anchorRemovedMs != 0 && (now - s.anchorRemovedMs) >= 1500ULL) {
             if (s.incidentId >= 0 && NativeIsIncidentValid(s.incidentId, 0)) {
@@ -3108,16 +3395,27 @@ namespace ems911 {
             s.active = false;
             s.incidentId = -1;
             s.anchorRemovedMs = 0;
+            s.keepBurning = false;
             return;
         }
 
         if (elapsed >= 180000ULL || !NativeIsIncidentValid(s.incidentId, 0)) {
-            Log("callVCPD [911:%s]: incident ended naturally (incId=%d elapsed=%llums)",
-                tag, s.incidentId, static_cast<unsigned long long>(elapsed));
+            if (s.keepBurning) {
+                const bool aExists = s.anchorRef.Valid() && DoesEntityExist(s.anchorRef);
+                const bool aAlive  = aExists && !IsEntityDead(s.anchorRef);
+                const bool aFire   = aExists && NativeIsEntityOnFire(s.anchorRef);
+                Log("callVCPD [911:%s]: incident ended naturally (incId=%d elapsed=%llums anchorExists=%d alive=%d onFire=%d)",
+                    tag, s.incidentId, static_cast<unsigned long long>(elapsed),
+                    aExists ? 1 : 0, aAlive ? 1 : 0, aFire ? 1 : 0);
+            } else {
+                Log("callVCPD [911:%s]: incident ended naturally (incId=%d elapsed=%llums)",
+                    tag, s.incidentId, static_cast<unsigned long long>(elapsed));
+            }
             CleanupIncidentAnchor(s);
             s.active = false;
             s.incidentId = -1;
             s.anchorRemovedMs = 0;
+            s.keepBurning = false;
             return;
         }
 
@@ -3214,8 +3512,8 @@ namespace ems911 {
             return BTN_NORMAL;
         }
         if (svcIdx == SVC_FIRE) {
-            if (g_fire.active) return BTN_EN_ROUTE;
-            if (now < g_fire.noEmergUntilMs) return BTN_NO_EMERGENCY;
+            if (g_fireInc.active) return BTN_EN_ROUTE;
+            if (now < g_fireInc.noEmergUntilMs) return BTN_NO_EMERGENCY;
             return BTN_NORMAL;
         }
         if (g_med.active) return BTN_EN_ROUTE;
@@ -3228,8 +3526,8 @@ namespace ems911 {
             if (g_police.active) CancelPolice();
             else DispatchPolice(now);
         } else if (svcIdx == SVC_FIRE) {
-            if (g_fire.active) CancelFire();
-            else DispatchFire(now);
+            if (g_fireInc.active) CancelIncident(g_fireInc, "fire");
+            else DispatchFireNative(now);
         } else if (svcIdx == SVC_MEDICAL) {
             if (g_med.active) CancelIncident(g_med, "med");
             else DispatchMedical(now);
@@ -3238,13 +3536,13 @@ namespace ems911 {
 
     static void Maintain(ULONGLONG now) {
         MaintainPolice(now);
-        MaintainFire(now);
+        MaintainIncident(g_fireInc, now, "fire");
         MaintainIncident(g_med, now, "med");
     }
 
     static void Shutdown() {
         CancelPolice();
-        CancelFire();
+        CancelIncident(g_fireInc, "fire");
         CancelIncident(g_med, "med");
     }
 }
@@ -3273,8 +3571,13 @@ static void MaintainEmergencyScanner(ULONGLONG now) {
         }
         return;
     }
-    int activeIncidents = CountActiveEmergencyIncidents();
-    bool hasEmergency = (activeIncidents > 0) || ems911::HasActiveDispatch();
+    int activeIncidents = 0;
+    const bool hasActiveDispatch = ems911::HasActiveDispatch();
+    const bool holdWellAlive = g_scanner.boostActive && (g_scanner.localHoldUntil > now + 1000ULL);
+    if (!hasActiveDispatch && !holdWellAlive) {
+        activeIncidents = CountActiveEmergencyIncidents();
+    }
+    bool hasEmergency = hasActiveDispatch || holdWellAlive || (activeIncidents > 0);
     int32_t prevMode = 0;
     uint8_t scannerEnabled = 0;
     int res = g_scanner.Maintain(now, hasEmergency, 3000ULL, &prevMode, &scannerEnabled);
@@ -3905,9 +4208,18 @@ namespace vphone {
                              Gdiplus::RectF(padX + 20.0f, by + 166.0f, btnW - 40.0f, 46.0f),
                              &centerFmt, &subWhiteBrush);
             } else if (st == ems911::BTN_NO_EMERGENCY) {
-                g.DrawString(isZh ? L"附近无紧急情况" : L"No Emergency Nearby", -1, &noEmergFont,
-                             Gdiplus::RectF(padX + 20.0f, by + 108.0f, btnW - 40.0f, 72.0f),
-                             &centerFmt, &whiteBrush);
+                if (i == ems911::SVC_FIRE) {
+                    g.DrawString(isZh ? L"附近无火情" : L"No Fire Nearby", -1, &activeMainFont,
+                                 Gdiplus::RectF(padX + 20.0f, by + 92.0f, btnW - 40.0f, 68.0f),
+                                 &centerFmt, &whiteBrush);
+                    g.DrawString(isZh ? L"请稍后再试" : L"Please try again later", -1, &activeSubFont,
+                                 Gdiplus::RectF(padX + 20.0f, by + 166.0f, btnW - 40.0f, 46.0f),
+                                 &centerFmt, &subWhiteBrush);
+                } else {
+                    g.DrawString(isZh ? L"附近无紧急情况" : L"No Emergency Nearby", -1, &noEmergFont,
+                                 Gdiplus::RectF(padX + 20.0f, by + 108.0f, btnW - 40.0f, 72.0f),
+                                 &centerFmt, &whiteBrush);
+                }
             } else {
                 const float iconSize = 86.0f;
                 const float iconCx = padX + btnW * 0.5f;
@@ -4190,7 +4502,7 @@ namespace vphone {
             if (!player.Valid() || !DoesEntityExist(player)) return;
             EnsureIconLoaded(now);
             if (g_iconKey == 0) return;
-        } else {
+        } else if (g_iconKey == 0) {
             EnsureIconLoaded(now);
         }
 
@@ -4342,16 +4654,23 @@ namespace vphone {
             static_cast<int>(ems911::GetButtonState(1, now)),
             static_cast<int>(ems911::GetButtonState(2, now)),
         };
-        if (g_mainTexKey == 0ULL ||
-            g_drawnFocusRow != g_focusRow ||
-            g_drawnBtnState[0] != curState[0] ||
-            g_drawnBtnState[1] != curState[1] ||
-            g_drawnBtnState[2] != curState[2] ||
-            g_drawnLang != curLang) {
+        static ULONGLONG s_lastMainTexFailMs = 0;
+        static ULONGLONG s_lastSplashTexFailMs = 0;
+        const bool needMain = (g_mainTexKey == 0ULL ||
+                               g_drawnFocusRow != g_focusRow ||
+                               g_drawnBtnState[0] != curState[0] ||
+                               g_drawnBtnState[1] != curState[1] ||
+                               g_drawnBtnState[2] != curState[2] ||
+                               g_drawnLang != curLang);
+        if (needMain && (g_mainTexKey != 0ULL || s_lastMainTexFailMs == 0 || (now - s_lastMainTexFailMs) >= 500ULL)) {
             BuildMainTexture(g_focusRow, curState, isZh);
+            if (g_mainTexKey == 0ULL) s_lastMainTexFailMs = now;
+            else s_lastMainTexFailMs = 0;
         }
-        if (!g_splashBuilt) {
+        if (!g_splashBuilt && (s_lastSplashTexFailMs == 0 || (now - s_lastSplashTexFailMs) >= 500ULL)) {
             BuildSplashTexture();
+            if (!g_splashBuilt) s_lastSplashTexFailMs = now;
+            else s_lastSplashTexFailMs = 0;
         }
 
         if (!EnsureRenderTargetAttached(player)) {
@@ -4380,6 +4699,14 @@ namespace vphone {
         }
     }
 
+    static bool NeedsPerFrameTick(ULONGLONG now) {
+        if (g_screenUp) return true;
+        if (g_tileId == 0) return false;
+        if (now < g_cancelGraceUntil) return true;
+        if (g_waitCancelKeyUp && now < g_cancelHardLimitMs) return true;
+        return false;
+    }
+
     static std::atomic<bool> g_shutdownOnce{false};
 
     static void Shutdown() {
@@ -4395,6 +4722,10 @@ namespace vphone {
             if (g_mainTexKey != 0ULL && VPHONE_HAS(picture_release)) {
                 g_ui.picture_release(ctx, g_mainTexKey);
                 g_mainTexKey = 0ULL;
+            }
+            if (g_iconKey != 0ULL && VPHONE_HAS(picture_release)) {
+                g_ui.picture_release(ctx, g_iconKey);
+                g_iconKey = 0ULL;
             }
             g_splashBuilt = false;
             if (g_tileId != 0 && VPHONE_HAS(phone_app_remove)) {
@@ -4436,7 +4767,8 @@ static void ScriptMain() {
             vh::scriptWait(500);
             continue;
         }
-        vh::scriptWait(0);
+        const ULONGLONG preNow = GetTickCount64();
+        vh::scriptWait(vphone::NeedsPerFrameTick(preNow) ? 0u : 50u);
         ULONGLONG now = GetTickCount64();
         if (now < g_ready_tick) continue;
 
