@@ -1,23 +1,23 @@
 # PoliceEcologyOptimize (PEO)
 
-&lt;img width=&quot;1040&quot; height=&quot;240&quot; alt=&quot;1PEO_LOGO&quot; src=&quot;https://github.com/user-attachments/assets/5b15a361-05c1-4149-b84e-ec62af88cf12&quot; /&gt;
+<img width="1040" height="240" alt="1PEO_LOGO" src="https://github.com/user-attachments/assets/5b15a361-05c1-4149-b84e-ec62af88cf12" />
 
 
-
-
-
-
+![Version](https://img.shields.io/badge/Version-v1.56-blue)
+![Game](https://img.shields.io/badge/GTA%20VI-v1.0.2.1-orange)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-lightgrey)
+![Framework](https://img.shields.io/badge/Framework-VODKA%20%2B%20VISE%201.1.0%20%2F%20ViceHook-green)
 
 **An external, memory-only police ecosystem overhaul suite for GTA VI (`v1.0.2.1`) — zero game file modifications.**
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;a href=&quot;#english&quot;&gt;English&lt;/a&gt; •
-  &lt;a href=&quot;#简体中文&quot;&gt;简体中文&lt;/a&gt;
-&lt;/p&gt;
+<p align="center">
+  <a href="#english">English</a> •
+  <a href="#简体中文">简体中文</a>
+</p>
 
 ---
 
-&lt;a id=&quot;english&quot;&gt;&lt;/a&gt;
+<a id="english"></a>
 
 ## English
 
@@ -103,7 +103,7 @@ PoliceEcologyOptimize/
 
 ---
 
-&lt;a id=&quot;简体中文&quot;&gt;&lt;/a&gt;
+<a id="简体中文"></a>
 
 ## 简体中文
 
