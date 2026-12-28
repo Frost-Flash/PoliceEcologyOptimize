@@ -99,6 +99,8 @@ static constexpr uint64_t N_IS_PED_IN_COMBAT                   = 0x9959D871B7A60
 static constexpr uint64_t N_IS_PED_IN_MELEE_COMBAT             = 0xE152AEA6B1DF64D3ull;
 static constexpr uint64_t N_GET_MELEE_TARGET_FOR_PED           = 0xED6802C6E75C1611ull;
 static constexpr uint64_t N_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY  = 0xEEBC537984918413ull;
+static constexpr uint64_t N_GET_ENTITY_HEALTH                  = 0x158C3F087DC97878ull;
+static constexpr uint64_t N_GET_PED_MAX_HEALTH                 = 0x17CDB10CB8FF5BE9ull;
 static constexpr uint64_t N_HAS_ENTITY_CLEAR_LOS_TO_ENTITY            = 0xD2DC5E5303200848ull;
 static constexpr uint64_t N_GET_ENTITY_COORDS                         = 0x6C660BB25792A0F9ull;
 static constexpr uint64_t N_IS_PED_FACING_PED                         = 0xF5ABA55C28E9B624ull;
@@ -263,6 +265,7 @@ struct Config {
     bool  meleeWitnessRequireLos     = true;   // 1 = verify HAS_ENTITY_CLEAR_LOS_TO_ENTITY direct line of sight
     bool  copWitnessNpcCrimes        = true;   // 1 = cops also directly witness NPC-vs-NPC/cop melee & NPC gunfire
     float copGunWitnessRadius        = 45.0f;  // Max distance for cop directly witnessing NPC gunfire
+    int   meleeMinDamage             = 5;      // Minimum actual HP loss required to confirm a melee assault (0=any hit flag)
     // Fix 3: When no blue circle exists, cop shooting/attacking NPC makes NPC wanted + spawns blue circle
     bool  copAttackNpcBlueCircle   = true;
     int   copAttackMeleeStars      = 2;      // Melee attack -> 2 stars
@@ -272,6 +275,7 @@ struct Config {
     // Mission guard: suspend all PoliceAiFix features while the player is in a mission
     bool  missionGuardEnabled      = true;
     int   missionGuardResumeDelayMs = 2000;
+    bool  filterPop7Peds           = false;  // 1=strictly skip popType==7 (POPTYPE_MISSION), 0=allow freeroam popType==7
     // Performance throttling
     int   activeTickMs             = 50;
     // Diagnostics
@@ -327,6 +331,7 @@ static void InitPathsAndLog() {
     g_cfg.enabled               = readInt("enabled", 1) != 0;
     g_cfg.missionGuardEnabled   = readInt("mission_guard_enabled", 1) != 0;
     g_cfg.missionGuardResumeDelayMs = readInt("mission_guard_resume_delay_ms", 2000);
+    g_cfg.filterPop7Peds        = readInt("filter_pop7_peds", 0) != 0;
     g_cfg.fixBlueCircleShooters = readInt("fix_blue_circle_shooters", 1) != 0;
     g_cfg.onlyInBlueCircle      = readInt("only_in_blue_circle", 1) != 0;
     g_cfg.useEngineHook         = readInt("use_engine_hook", 1) != 0;
@@ -353,6 +358,9 @@ static void InitPathsAndLog() {
     g_cfg.meleeWitnessRequireLos     = readInt("melee_witness_require_los", 1) != 0;
     g_cfg.copWitnessNpcCrimes        = readInt("cop_witness_npc_crimes", 1) != 0;
     g_cfg.copGunWitnessRadius        = readFloat("cop_gun_witness_radius", 45.0f);
+    g_cfg.meleeMinDamage             = readInt("melee_min_damage", 5);
+    if (g_cfg.meleeMinDamage < 0)   g_cfg.meleeMinDamage = 0;
+    if (g_cfg.meleeMinDamage > 100) g_cfg.meleeMinDamage = 100;
 
     g_cfg.copAttackNpcBlueCircle = readInt("cop_attack_npc_create_blue_circle", 1) != 0;
     g_cfg.copAttackMeleeStars    = readInt("cop_attack_melee_stars", 2);
@@ -1309,38 +1317,63 @@ static bool WasMeleeRecentlyReported(uint32_t handle, DWORD nowMs) {
     return false;
 }
 
-struct MeleeWatchEntry {
-    uint32_t handle      = 0;
-    DWORD    firstSeenMs = 0;
-    DWORD    lastSeenMs  = 0;
+struct PedHealthTrack {
+    EntityRef ref{};
+    int       lastHp    = 0;
+    int       recentDmg = 0;
+    DWORD     lastDmgMs = 0;
 };
-static constexpr int MAX_MELEE_WATCH = 32;
-static MeleeWatchEntry g_meleeWatch[MAX_MELEE_WATCH] = {};
+static constexpr int MAX_HP_SLOTS = 1024;
+static PedHealthTrack g_hpTrack[MAX_HP_SLOTS] = {};
+static PedHealthTrack g_playerHpTrack{};
 
-static bool CheckMeleeSustained(uint32_t handle, DWORD nowMs, DWORD confirmMs) {
-    if (handle == 0) return false;
-    int emptySlot = -1;
-    int oldestSlot = 0;
-    DWORD oldestMs = g_meleeWatch[0].lastSeenMs;
-    for (int i = 0; i < MAX_MELEE_WATCH; ++i) {
-        if (g_meleeWatch[i].handle == handle) {
-            if ((nowMs - g_meleeWatch[i].lastSeenMs) > 2000u) {
-                g_meleeWatch[i].firstSeenMs = nowMs;
-            }
-            g_meleeWatch[i].lastSeenMs = nowMs;
-            return (nowMs - g_meleeWatch[i].firstSeenMs) >= confirmMs;
-        }
-        if (g_meleeWatch[i].handle == 0 && emptySlot < 0) emptySlot = i;
-        if (g_meleeWatch[i].lastSeenMs < oldestMs) {
-            oldestMs = g_meleeWatch[i].lastSeenMs;
-            oldestSlot = i;
+static bool UpdatePedHealthTrack(PedHealthTrack& t, const EntityRef& ref, int curHp, DWORD nowMs) {
+    if (!(t.ref == ref)) {
+        t.ref       = ref;
+        t.lastHp    = curHp;
+        t.recentDmg = 0;
+        t.lastDmgMs = 0;
+        return true;
+    }
+    if (curHp < t.lastHp) {
+        int drop = t.lastHp - curHp;
+        if (t.lastDmgMs == 0 || (nowMs - t.lastDmgMs) > 3000u) t.recentDmg = drop;
+        else t.recentDmg += drop;
+        t.lastDmgMs = nowMs;
+        t.lastHp    = curHp;
+    } else if (curHp > t.lastHp) {
+        t.lastHp = curHp;
+    } else if (t.lastDmgMs != 0 && (nowMs - t.lastDmgMs) > 3000u) {
+        t.recentDmg = 0;
+        t.lastDmgMs = 0;
+    }
+    return false;
+}
+
+static bool VerifyRealMeleeDamage(const EntityRef& victimRef, uint32_t slotHint,
+                                  const EntityRef& playerRef, DWORD nowMs, bool victimDeadOrDying) {
+    if (victimDeadOrDying || g_cfg.meleeMinDamage <= 0) return true;
+    int curHp = CallIntE(N_GET_ENTITY_HEALTH, victimRef);
+    PedHealthTrack* ht = nullptr;
+    if (playerRef.valid() && victimRef == playerRef) {
+        ht = &g_playerHpTrack;
+    } else if (slotHint < MAX_HP_SLOTS) {
+        ht = &g_hpTrack[slotHint];
+    } else if (g_fnResolve) {
+        EntityRef copy = victimRef;
+        uintptr_t obj = g_fnResolve(&copy);
+        uint32_t rawSlot = 0;
+        if (obj > 0x10000ULL && SafeRead(obj + 0x9C, &rawSlot)) {
+            uint32_t sIdx = rawSlot & 0x1FFFFu;
+            if (sIdx < MAX_HP_SLOTS) ht = &g_hpTrack[sIdx];
         }
     }
-    int slot = (emptySlot >= 0) ? emptySlot : oldestSlot;
-    g_meleeWatch[slot].handle      = handle;
-    g_meleeWatch[slot].firstSeenMs = nowMs;
-    g_meleeWatch[slot].lastSeenMs  = nowMs;
-    return confirmMs == 0;
+    if (ht != nullptr) {
+        bool firstSeen = UpdatePedHealthTrack(*ht, victimRef, curHp, nowMs);
+        if (!firstSeen) return (ht->recentDmg >= g_cfg.meleeMinDamage);
+    }
+    int maxHp = CallIntE(N_GET_PED_MAX_HEALTH, victimRef);
+    return (maxHp > 0 && curHp > 0 && (maxHp - curHp) >= g_cfg.meleeMinDamage);
 }
 
 static void StampMeleeReported(uint32_t handle, DWORD nowMs) {
@@ -1398,9 +1431,10 @@ static void ResetAllState() {
     for (auto& entry : g_meleeReported) {
         entry = MeleeReportEntry{};
     }
-    for (auto& w : g_meleeWatch) {
-        w = MeleeWatchEntry{};
+    for (auto& h : g_hpTrack) {
+        h = PedHealthTrack{};
     }
+    g_playerHpTrack = PedHealthTrack{};
     ClearAllSuppressed();
 }
 
@@ -1452,6 +1486,10 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
     // after reading so a stale collision record cannot resurface later.
     const bool playerInVehicle = scanMeleeOnPlayer &&
                                  Native_IsPedInAnyVehicle(playerRef, false);
+    const DWORD nowMs = GetTickCount();
+    if ((scanMeleeOnPlayer || scanDirectNpcCrimes) && playerRef.valid()) {
+        UpdatePedHealthTrack(g_playerHpTrack, playerRef, CallIntE(N_GET_ENTITY_HEALTH, playerRef), nowMs);
+    }
     bool clearPlayerLastDamageThisScan = false;
     uintptr_t playerObj = 0;
     uintptr_t secondaryObj = 0;
@@ -1492,8 +1530,8 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         if (secondaryRaw != 0 && handle == secondaryRaw) continue;
         if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
         if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
-        // Skip mission / permanent / random-event script entities (both suspects and cops).
-        if (entity_script_guard::IsMissionOrPermanentPed(pedObj)) continue;
+        // Skip permanent (popType==6) and optionally mission/random-event (popType==7) script entities.
+        if (entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds)) continue;
 
         EntityRef ref = {0, 0};
         g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
@@ -1508,6 +1546,10 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         bool isCop = IsPedACopFast(handle, ref);
         if (isCop && entity_script_guard::IsScriptLockedPed(g_gameBase, handle)) continue;
         if (!isCop && !CallBoolE(N_IS_PED_HUMAN, ref)) continue;
+
+        if ((scanMeleeOnPlayer || scanDirectNpcCrimes) && i < MAX_HP_SLOTS) {
+            UpdatePedHealthTrack(g_hpTrack[i], ref, CallIntE(N_GET_ENTITY_HEALTH, ref), nowMs);
+        }
 
         Vec3 pos{0.0f, 0.0f, 0.0f};
         if (!Native_GetEntityCoords(ref, pos)) continue;
@@ -1570,6 +1612,7 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
                          (dPlayerSq <= 4.5f * 4.5f && inCombatWithPlayer));
 
                     bool hitPlayer = false;
+                    bool realPlayerDmg = false;
                     if (dPlayerSq <= 5.0f * 5.0f) {
                         if (!firearmChecked) {
                             hasFirearm = CallBoolEI(N_IS_PED_ARMED, ref, 4);
@@ -1578,26 +1621,17 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
                         if (!hasFirearm &&
                             Native_HasEntityBeenDamagedByEntity(playerRef, ref)) {
                             hitPlayer = true;
+                            realPlayerDmg = VerifyRealMeleeDamage(
+                                playerRef, UINT32_MAX, playerRef, nowMs,
+                                CallBoolEI(N_IS_PED_DEAD_OR_DYING, playerRef, 0));
                             clearPlayerLastDamageThisScan = true;
                         }
                     }
 
-                    // Signal 1/2: active melee lock; confirmed hit upgrades to MELEE_HIT_PLAYER.
-                    if (meleeLockOnPlayer) {
+                    // Require confirmed melee hit with actual HP loss (ignore non-damaging shoves / sports).
+                    if (meleeLockOnPlayer && hitPlayer && realPlayerDmg) {
                         meleeOnPlayer = true;
-                        meleeSignal   = hitPlayer ? 2 : 1;
-                    }
-
-                    // Signal 3: active melee state + combat with player + not fleeing.
-                    if (!meleeOnPlayer && inMeleeCached && inCombatWithPlayer && dPlayerSq <= 8.0f * 8.0f) {
-                        if (!firearmChecked) {
-                            hasFirearm = CallBoolEI(N_IS_PED_ARMED, ref, 4);
-                            firearmChecked = true;
-                        }
-                        if (!hasFirearm && !CallBoolE(N_IS_PED_FLEEING, ref)) {
-                            meleeOnPlayer = true;
-                            meleeSignal   = 3;
-                        }
+                        meleeSignal   = 2;
                     }
                 }
             }
@@ -1628,15 +1662,21 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
                     }
                     if (inMeleeCached && meleeTgtCached.valid() && !(meleeTgtCached == playerRef) &&
                         !(secondaryRef.valid() && meleeTgtCached == secondaryRef) &&
-                        CallBoolE(N_DOES_ENTITY_EXIST, meleeTgtCached) &&
-                        !CallBoolEI(N_IS_PED_DEAD_OR_DYING, meleeTgtCached, 0)) {
+                        CallBoolE(N_DOES_ENTITY_EXIST, meleeTgtCached)) {
+                        const bool targetDead = CallBoolEI(N_IS_PED_DEAD_OR_DYING, meleeTgtCached, 0);
                         Vec3 tp{0.0f, 0.0f, 0.0f};
                         if (Native_GetEntityCoords(meleeTgtCached, tp) &&
                             DistSq(pos, tp) <= 6.0f * 6.0f) {
-                            directCrimeKind = CallBoolE(N_IS_PED_A_COP, meleeTgtCached) ? 3 : 2;
-                            victimRef       = meleeTgtCached;
-                            victimPos       = tp;
-                            if (meleeSignal == 0) meleeSignal = 1;
+                            if (Native_HasEntityBeenDamagedByEntity(meleeTgtCached, ref)) {
+                                bool realDmg = VerifyRealMeleeDamage(meleeTgtCached, UINT32_MAX, playerRef, nowMs, targetDead);
+                                Native_ClearEntityLastDamageEntity(meleeTgtCached);
+                                if (realDmg) {
+                                    directCrimeKind = CallBoolE(N_IS_PED_A_COP, meleeTgtCached) ? 3 : 2;
+                                    victimRef       = meleeTgtCached;
+                                    victimPos       = tp;
+                                    meleeSignal     = 2;
+                                }
+                            }
                         }
                     }
                 }
@@ -1791,7 +1831,6 @@ static bool TryReportCopWitnessedCrimes(int pedCount, const Vec3& playerPos,
                                         uint32_t& totalMeleeBlueCircles) {
     if (!g_buildVerified) return false;
     if (!g_cfg.useNativeReportCrime && !g_fnReportCrime) return false;
-    if (activeLawZones >= 2) return false;
 
     const float maxMeleeR = (g_cfg.meleeWitnessRadius < g_cfg.meleeReactRadius)
                             ? g_cfg.meleeWitnessRadius : g_cfg.meleeReactRadius;
@@ -1804,18 +1843,21 @@ static bool TryReportCopWitnessedCrimes(int pedCount, const Vec3& playerPos,
         if (ArrestCoord::IsSuspectOwned(p.handle, nowMs64)) continue;
         if (WasMeleeRecentlyReported(p.handle, nowMs)) continue;
 
+        const bool isGunfire = (p.directCrimeKind == 4);
+        if (activeLawZones >= (isGunfire ? 3 : 2)) continue;
+
         if (CallIntE(N_GET_PLAYER_WANTED_LEVEL, p.ref) > 0 ||
             Native_IsLawIncidentActive(p.ref)) {
             continue;
         }
 
-        const bool isGunfire = (p.directCrimeKind == 4);
-        if (!isGunfire && p.meleeSignal != 2 && !CheckMeleeSustained(p.handle, nowMs, 600u)) {
+        if (!isGunfire && p.meleeSignal != 2) {
             continue;
         }
 
         const float maxR  = isGunfire ? maxGunR : maxMeleeR;
         const float maxR2 = maxR * maxR;
+        const float maxDz = isGunfire ? 15.0f : 4.5f;
 
         float bestCopD2        = 1e30f;
         float bestCopDz        = 0.0f;
@@ -1835,16 +1877,39 @@ static bool TryReportCopWitnessedCrimes(int pedCount, const Vec3& playerPos,
             if (d2 > maxR2 || d2 >= bestCopD2) continue;
 
             float dz = fabsf(cop.pos.z - p.pos.z);
-            if (dz > 4.5f) continue;
+            if (dz > maxDz) continue;
 
-            if (g_cfg.meleeWitnessOnFootOnly && Native_IsPedInAnyVehicle(cop.ref, false)) continue;
+            if (!isGunfire && g_cfg.meleeWitnessOnFootOnly && Native_IsPedInAnyVehicle(cop.ref, false)) continue;
 
             float dist = sqrtf(d2);
             int copIn = 0, susIn = 0;
             const char* mode = "NONE";
-            if (!CanCopDirectlyWitness(cop, p, dist, maxR, g_cfg.meleeCloseWitnessRadius,
-                                       g_cfg.meleeWitnessRequireLos, &copIn, &susIn, &mode)) {
-                continue;
+            if (isGunfire) {
+                uint32_t copA4 = 0x7FFEu, susA4 = 0x7FFEu;
+                SafeRead(cop.obj + 0xA4, &copA4);
+                SafeRead(p.obj + 0xA4, &susA4);
+                uint32_t copIntBits = copA4 & 0x7FFEu;
+                uint32_t susIntBits = susA4 & 0x7FFEu;
+                bool copIndoor = (copIntBits != 0x7FFEu);
+                bool susIndoor = (susIntBits != 0x7FFEu);
+                copIn = copIndoor ? 1 : 0;
+                susIn = susIndoor ? 1 : 0;
+
+                if (dist <= 30.0f) {
+                    mode = "GUNFIRE_HEARD";
+                } else {
+                    const bool sameSpace = (copIndoor == susIndoor && (!copIndoor || copIntBits == susIntBits));
+                    if (!sameSpace && g_cfg.meleeWitnessRequireLos &&
+                        !Native_HasEntityClearLosToEntity(cop.ref, p.ref)) {
+                        continue;
+                    }
+                    mode = "GUNFIRE_RANGE";
+                }
+            } else {
+                if (!CanCopDirectlyWitness(cop, p, dist, maxR, g_cfg.meleeCloseWitnessRadius,
+                                           g_cfg.meleeWitnessRequireLos, &copIn, &susIn, &mode)) {
+                    continue;
+                }
             }
 
             bestCopD2       = d2;
@@ -2145,7 +2210,7 @@ static void ScriptMain() {
            "fixShooters=%d onlyInBlue=%d useHook=%d combatMode=%d overrideCI=%d "
            "reactR=%.1f disengR=%.1f memMs=%d reissueMs=%d maxCops=%d | "
            "fixMeleeBC=%d meleeIgnoreWanted=%d meleeReactR=%.1f meleeDisengR=%.1f meleeMemMs=%d | "
-           "copAttackBC=%d(melee=%d,gun=%d,cdMs=%d) nativeReport=%d dispCoords=%d scanner=%d",
+           "copAttackBC=%d(melee=%d,gun=%d,cdMs=%d) nativeReport=%d dispCoords=%d scanner=%d filterPop7=%d",
            g_cfg.enabled ? 1 : 0,
            g_cfg.fixBlueCircleShooters ? 1 : 0, g_cfg.onlyInBlueCircle ? 1 : 0,
            g_cfg.useEngineHook ? 1 : 0, g_cfg.combatMode,
@@ -2156,13 +2221,14 @@ static void ScriptMain() {
            g_cfg.copAttackNpcBlueCircle ? 1 : 0, g_cfg.copAttackMeleeStars,
            g_cfg.copAttackGunStars, g_cfg.copAttackCooldownMs,
            g_cfg.useNativeReportCrime ? 1 : 0, g_cfg.nativeReportDispatchCoords ? 1 : 0,
-           g_cfg.blueCircleScannerAudio ? 1 : 0);
+           g_cfg.blueCircleScannerAudio ? 1 : 0, g_cfg.filterPop7Peds ? 1 : 0);
     LogMsg("[FIX2] Collision guard active: on-foot melee evidence required; vehicle contacts excluded");
-    LogMsg("[FIX2] Direct witness policy: closeR=%.1fm maxMeleeR=%.1fm gunR=%.1fm fov=%.0fdeg requireOnDuty=%d onFootOnly=%d requireLOS=%d npcCrimes=%d",
+    LogMsg("[FIX2] Direct witness policy: closeR=%.1fm maxMeleeR=%.1fm gunR=%.1fm fov=%.0fdeg requireOnDuty=%d onFootOnly=%d requireLOS=%d npcCrimes=%d minDmg=%d",
            g_cfg.meleeCloseWitnessRadius, g_cfg.meleeWitnessRadius, g_cfg.copGunWitnessRadius,
            g_cfg.meleeWitnessFovDeg,
            g_cfg.meleeRequireOnDutyCop ? 1 : 0, g_cfg.meleeWitnessOnFootOnly ? 1 : 0,
-           g_cfg.meleeWitnessRequireLos ? 1 : 0, g_cfg.copWitnessNpcCrimes ? 1 : 0);
+           g_cfg.meleeWitnessRequireLos ? 1 : 0, g_cfg.copWitnessNpcCrimes ? 1 : 0,
+           g_cfg.meleeMinDamage);
     LogMsg("[MISSION-GUARD] enabled=%d resumeDelayMs=%d flag=%d",
            g_cfg.missionGuardEnabled ? 1 : 0, g_cfg.missionGuardResumeDelayMs,
            (g_buildVerified && mission_guard::ReadMissionFlag(g_gameBase)) ? 1 : 0);

@@ -1,12 +1,16 @@
 // ============================================================================
-// callVCPD.cpp (v5.6) — GTA VI v1.0.2.1 (PE TimeDateStamp 1794606036)
-//   - Standalone 3D-phone VCPD app (ui_mode=1) rendered via GDI+ onto the held
-//     phone RenderTarget, Contacts 911 shortcut (ui_mode=2), and frame-gen-safe
-//     Win32 layered 2D overlay (ui_mode=3).
-//   - Dispatches unknown-suspect blue-circle incidents (1-5 stars) via stealth
-//     underground virtual anchor peds (player stays 0 stars) or legacy wanted.
-//   - Coordinates 2D police dispatch scanner audio via common/BlueCircleScanner.h
-//     and routes ambient 3D chatter to 2D when manual radio override is ON.
+// callVCPD.cpp (v7.0) — GTA VI v1.0.2.1 (PE TimeDateStamp 1794606036)
+//   - Unified 911 Emergency Dispatch 3D-phone app ("紧急呼叫" / "911")
+//     rendered via GDI+ onto the held 3D phone RenderTarget (App mode only).
+//   - Dispatch architecture:
+//       * Police: native v5.6 unknown-suspect crime report on stealth anchor
+//       * Fire: 4-seat fire engine response (150-230m road spawn, fixed call
+//         location, on-scene suppression & departure, auto-reset phone button)
+//       * Medical: native _CREATE_INCIDENT_WITH_PED with dead stealth anchor
+//         directly at the player's feet
+//     with natural-departure & cancel support.
+//   - 2D dispatch scanner radio includes Police (type=1), Fire (type=2), and
+//     Medical (type=3) incidents, plus active 911 dispatches.
 //   - Follows game language (zh-CN/zh-TW -> Chinese, others -> English).
 // ============================================================================
 
@@ -20,9 +24,9 @@
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <climits>
 #include <atomic>
 #include <vise.h>
 #include <vise/game_ui.hpp>
@@ -30,18 +34,27 @@
 #include "../common/GameLanguage.h"
 
 // ============================================================================
-// EntityRef (16-byte ViceHook Entity reference)
+// Basic Types
 // ============================================================================
 struct EntityRef {
-    uint64_t lo;
-    uint64_t hi;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
     bool Valid() const { return (lo | hi) != 0; }
     bool operator==(const EntityRef& o) const { return lo == o.lo && hi == o.hi; }
     bool operator!=(const EntityRef& o) const { return !(*this == o); }
 };
 
+struct Vec3 { float x = 0.0f, y = 0.0f, z = 0.0f; };
+
+struct VehSpatialEntry {
+    uintptr_t nodePtr;
+    float     distSq;
+    uint32_t  pad;
+};
+static_assert(sizeof(VehSpatialEntry) == 16, "VehSpatialEntry size mismatch");
+
 // ============================================================================
-// ViceHook Dynamic Exports (no external SDK headers required)
+// ViceHook Dynamic Exports
 // ============================================================================
 namespace vh {
     using ScriptMainFn     = void (*)();
@@ -53,39 +66,28 @@ namespace vh {
     using ScriptWaitFn     = void (*)(DWORD);
     using KeyRegFn         = void (*)(KeyHandlerFn);
     using KeyUnregFn       = void (*)(KeyHandlerFn);
-    using BlockInputFn     = void (*)(uint32_t flags);
     using NativeInitFn     = void (*)(uint64_t);
     using NativePush64Fn   = void (*)(uint64_t);
     using NativeCallFn     = uint64_t* (*)();
     using GetGameBaseFn    = uintptr_t (*)();
-    using ShowNotifFn      = void (*)(const char* text);
     using LogLineFn        = void (*)(const char* text);
-    // Verified from ViceHook.dll @ 0x180020630:
-    //   arg1 (rcx): uint64_t modelKey (64-bit model key, e.g. from GET_ENTITY_MODEL)
-    //   arg2 (rdx): const float* pos4 (16-byte {x, y, z, 0} global world coords)
-    //   arg3 (xmm2): float heading
-    //   arg4 (r9):  EntityRef* outPed
-    //   returns 1 on success, 0 on failure
     using SpawnPedFn       = int (*)(uint64_t modelKey, const float* pos4, float heading, EntityRef* outPed);
+    using SpawnVehicleFn   = int (*)(uint64_t modelKey, const float* pos4, float heading, EntityRef* outVeh);
     using UnloadHandlerFn  = void (*)();
     using UnloadRegFn      = void (*)(HMODULE, UnloadHandlerFn);
-
-    static constexpr uint32_t BLOCK_KEYBOARD = 0x1;
-    static constexpr uint32_t BLOCK_PAD_NAV  = 0x2;
 
     static ScriptRegisterFn scriptRegister            = nullptr;
     static ScriptUnregFn    scriptUnregister          = nullptr;
     static ScriptWaitFn     scriptWait                = nullptr;
     static KeyRegFn         keyboardHandlerRegister   = nullptr;
     static KeyUnregFn       keyboardHandlerUnregister = nullptr;
-    static BlockInputFn     blockGameInput            = nullptr;
     static NativeInitFn     nativeInit                = nullptr;
     static NativePush64Fn   nativePush64              = nullptr;
     static NativeCallFn     nativeCall                = nullptr;
     static GetGameBaseFn    getGameBase               = nullptr;
-    static ShowNotifFn      showNotification          = nullptr;
     static LogLineFn        logLine                   = nullptr;
     static SpawnPedFn       spawnPed                  = nullptr;
+    static SpawnVehicleFn   spawnVehicle              = nullptr;
     static UnloadRegFn      unloadHandlerRegister     = nullptr;
 
     static bool Init() {
@@ -96,14 +98,13 @@ namespace vh {
         scriptWait                = reinterpret_cast<ScriptWaitFn>(reinterpret_cast<void*>(GetProcAddress(h, "scriptWait")));
         keyboardHandlerRegister   = reinterpret_cast<KeyRegFn>(reinterpret_cast<void*>(GetProcAddress(h, "keyboardHandlerRegister")));
         keyboardHandlerUnregister = reinterpret_cast<KeyUnregFn>(reinterpret_cast<void*>(GetProcAddress(h, "keyboardHandlerUnregister")));
-        blockGameInput            = reinterpret_cast<BlockInputFn>(reinterpret_cast<void*>(GetProcAddress(h, "blockGameInput")));
         nativeInit                = reinterpret_cast<NativeInitFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeInit")));
         nativePush64              = reinterpret_cast<NativePush64Fn>(reinterpret_cast<void*>(GetProcAddress(h, "nativePush64")));
         nativeCall                = reinterpret_cast<NativeCallFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeCall")));
         getGameBase               = reinterpret_cast<GetGameBaseFn>(reinterpret_cast<void*>(GetProcAddress(h, "getGameBase")));
-        showNotification          = reinterpret_cast<ShowNotifFn>(reinterpret_cast<void*>(GetProcAddress(h, "showNotification")));
         logLine                   = reinterpret_cast<LogLineFn>(reinterpret_cast<void*>(GetProcAddress(h, "logLine")));
         spawnPed                  = reinterpret_cast<SpawnPedFn>(reinterpret_cast<void*>(GetProcAddress(h, "spawnPed")));
+        spawnVehicle              = reinterpret_cast<SpawnVehicleFn>(reinterpret_cast<void*>(GetProcAddress(h, "spawnVehicle")));
         unloadHandlerRegister     = reinterpret_cast<UnloadRegFn>(reinterpret_cast<void*>(GetProcAddress(h, "unloadHandlerRegister")));
         return scriptRegister && scriptUnregister && scriptWait &&
                keyboardHandlerRegister && keyboardHandlerUnregister &&
@@ -117,7 +118,7 @@ namespace vh {
 static constexpr uint32_t  EXPECTED_PE_TIMESTAMP   = 1794606036u;
 
 static constexpr uintptr_t RVA_PED_POOL            = 0x0ABB6918;
-static constexpr uintptr_t RVA_LAW_INCIDENT_POOL   = 0x0A02CEB8; // CLawIncident pool (stride 0xB2C0, active iff [zone+0x2B58]==1)
+static constexpr uintptr_t RVA_LAW_INCIDENT_POOL   = 0x0A02CEB8; // CIncident pool (type at +0x2B58: 1=Law, 2=Fire, 3=Injury)
 static constexpr uintptr_t RVA_C4A_POOL            = 0x099AB248;
 static constexpr uintptr_t RVA_PED_ECS_MGR         = 0x0AB56E30;
 static constexpr uintptr_t RVA_RESOLVE_ENTITY      = 0x0526E340;
@@ -129,29 +130,41 @@ static constexpr uintptr_t RVA_IS_PLAYER_COMPANION = 0x05226D60;
 static constexpr uintptr_t RVA_HAS_PED_C4A         = 0x04FD55E0;
 static constexpr uintptr_t RVA_GET_PED_C4A         = 0x00D01E10;
 static constexpr uintptr_t RVA_HAS_PED_C40         = 0x050EA240;
-static constexpr uintptr_t RVA_ATTACH_PED_C4A      = 0x05D0E400;
-static constexpr uintptr_t RVA_ATTACH_PED_C40      = 0x05DC3530;
-static constexpr uintptr_t RVA_GET_PED_INCIDENT    = 0x00E4F330;
-static constexpr uintptr_t RVA_RAISE_WANTED        = 0x02367480;
-static constexpr uintptr_t RVA_CLEAR_WANTED        = 0x02367780;
-static constexpr uintptr_t RVA_WANTED_THRESHOLD    = 0x009B1520;
-static constexpr uintptr_t RVA_CRIME_DESC_HASH     = 0x00886630;
-static constexpr uintptr_t RVA_CRIME_REPORT_INIT   = 0x05834D60;
-static constexpr uintptr_t RVA_CRIME_REPORT_SETUP  = 0x05750F80;
-static constexpr uintptr_t RVA_CONVERT_POS         = 0x04DC3790;
-static constexpr uintptr_t RVA_CRIME_REPORT_FIN    = 0x05CB85F0;
-static constexpr uintptr_t RVA_LAW_REPORT_CRIME    = 0x01DD72B0;
+static constexpr uintptr_t RVA_ATTACH_PED_C4A        = 0x05D0E400;
+static constexpr uintptr_t RVA_ATTACH_PED_C40        = 0x05DC3530;
+static constexpr uintptr_t RVA_GET_PED_INCIDENT      = 0x00E4F330;
+static constexpr uintptr_t RVA_RAISE_WANTED          = 0x02367480;
+static constexpr uintptr_t RVA_CLEAR_WANTED          = 0x02367780;
+static constexpr uintptr_t RVA_WANTED_THRESHOLD      = 0x009B1520;
+static constexpr uintptr_t RVA_CRIME_DESC_HASH       = 0x00886630;
+static constexpr uintptr_t RVA_CRIME_REPORT_INIT     = 0x05834D60;
+static constexpr uintptr_t RVA_CRIME_REPORT_SETUP    = 0x05750F80;
+static constexpr uintptr_t RVA_CONVERT_POS           = 0x04DC3790;
+static constexpr uintptr_t RVA_CRIME_REPORT_FIN      = 0x05CB85F0;
+static constexpr uintptr_t RVA_LAW_REPORT_CRIME      = 0x01DD72B0;
+static constexpr uintptr_t RVA_VEH_SPATIAL_MGR       = 0x0A9EC940;
+static constexpr uintptr_t RVA_VEH_SPATIAL_QUERY     = 0x04F8D270;
+static constexpr uintptr_t RVA_VEH_RESOLVE_ENTRY     = 0x05310CD0;
+static constexpr uintptr_t RVA_BUILD_VEH_REF         = 0x01FBBAC0;
+static constexpr uintptr_t RVA_FIND_INCIDENT_BY_ID   = 0x01397390;
+static constexpr uintptr_t RVA_GET_INCIDENT_ENTITIES = 0x05501E50;
+static constexpr uintptr_t RVA_GET_PED_INJURY_COMP   = 0x04DB7B80;
+static constexpr uintptr_t RVA_CFIRE_ARRAY         = 0x0AB83ED0;
+static constexpr uintptr_t RVA_CFIRE_BITMASK       = 0x0AB83ED8;
+static constexpr uintptr_t RVA_CFIRE_CAP           = 0x0AB83EF0;
+static constexpr uintptr_t RVA_PATHFIND_PTR        = 0x0A9E88C0ULL;
 
 static constexpr uint64_t N_PLAYER_PED_ID                      = 0x6471F11FF69D8A77ULL;
 static constexpr uint64_t N_SECONDARY_PLAYER_PED               = 0xDA47D31E9BE29968ULL;
-static constexpr uint64_t N_GET_PLAYER_INDEX                   = 0x26A8372BB81C7A4FULL;
-static constexpr uint64_t N_GET_PLAYER_WANTED_LVL              = 0xF6740262543ACD06ULL;
-static constexpr uint64_t N_DISABLE_PLAYER_FIRING              = 0x2A060376D68F6D60ULL;
-static constexpr uint64_t N_SET_TIME_SCALE                     = 0xAF7AB7A9697D509FULL;
 static constexpr uint64_t N_FREEZE_ENTITY_POSITION             = 0x294E68AB82610485ULL;
 static constexpr uint64_t N_IS_ENTITY_DEAD                     = 0x18AFB44582A4E077ULL;
 static constexpr uint64_t N_DOES_ENTITY_EXIST                  = 0xD1F0E9882BD42914ULL;
 static constexpr uint64_t N_GET_ENTITY_MODEL                   = 0x6DEF2C9A2589560CULL;
+static constexpr uint64_t N_GET_ENTITY_COORDS                  = 0x6C660BB25792A0F9ULL;
+static constexpr uint64_t N_GET_ENTITY_HEALTH                  = 0x158C3F087DC97878ULL;
+static constexpr uint64_t N_GET_ENTITY_MAX_HEALTH              = 0x92E8F3C3EA28A89FULL;
+static constexpr uint64_t N_SET_ENTITY_HEALTH                  = 0x742054EA53D89812ULL;
+static constexpr uint64_t N_GET_ENTITY_SPEED                   = 0x5ACC207E04945AEFULL;
 static constexpr uint64_t N_SET_ENTITY_VISIBLE                 = 0x37B27ED0E86B4B03ULL;
 static constexpr uint64_t N_SET_ENTITY_ALPHA                   = 0xE2618458F20896D4ULL;
 static constexpr uint64_t N_SET_ENTITY_COLLISION               = 0xF6BAC47309907DF6ULL;
@@ -162,16 +175,60 @@ static constexpr uint64_t N_SET_BLOCKING_NON_TEMP_EVENTS       = 0x9268240B60755
 static constexpr uint64_t N_DELETE_PED                         = 0x066C9A3A33F10EBFULL;
 static constexpr uint64_t N_DELETE_ENTITY                      = 0x42E65B68B32C7387ULL;
 static constexpr uint64_t N_IS_PED_DEAD_OR_DYING               = 0x7736AFC7CCE82124ULL;
+static constexpr uint64_t N_IS_PED_FATALLY_INJURED             = 0xA912A57F27C6BAF8ULL;
+static constexpr uint64_t N_WAS_PED_KNOCKED_OUT                = 0x153112DE9E89808CULL;
+static constexpr uint64_t N_IS_PED_RAGDOLL                     = 0xA7E3A4AAB81B1688ULL;
 static constexpr uint64_t N_IS_PED_A_PLAYER                    = 0x73934974EDACB3CBULL;
 static constexpr uint64_t N_IS_PED_A_COP                       = 0xCC532654BF7AE433ULL;
 static constexpr uint64_t N_IS_PED_HUMAN                       = 0x566D8862467FF9E2ULL;
 static constexpr uint64_t N_GET_PED_REL_GROUP_DEF              = 0xE84E1C71BD022F0FULL;
+static constexpr uint64_t N_IS_ENTITY_ON_FIRE                  = 0x31DA83C1E4283C8EULL;
+static constexpr uint64_t N_STOP_ENTITY_FIRE                   = 0x3BF3E1677C6F8AE2ULL;
+static constexpr uint64_t N_STOP_FIRE_IN_RANGE                 = 0x42BDE8F724C70DB8ULL;
+static constexpr uint64_t N_GET_NUMBER_OF_FIRES_IN_RANGE       = 0x0519E1F7069E8439ULL;
+static constexpr uint64_t N_GET_CLOSEST_FIRE_POS               = 0x80BB7D9E49B9049AULL;
+static constexpr uint64_t N_SET_ENTITY_AS_NO_LONGER_NEEDED     = 0xE9D4698BB68E2D07ULL;
+static constexpr uint64_t N_SET_PED_INTO_VEHICLE               = 0x61E3F9C208A4F29DULL;
+static constexpr uint64_t N_SET_VEHICLE_ENGINE_ON              = 0x3465D18749B305EBULL;
+static constexpr uint64_t N_SET_VEHICLE_ON_GROUND_PROPERLY     = 0xFE1F80AD8D9CCCDAULL;
+static constexpr uint64_t N_SET_VEHICLE_FORWARD_SPEED          = 0x60ED09180606D50BULL;
+static constexpr uint64_t N_GET_VEHICLE_MAX_PASSENGERS         = 0xEA19D1F9563AA0E3ULL;
+static constexpr uint64_t N_CLEAR_PED_TASKS                    = 0xE9500D321E10C3EDULL;
+static constexpr uint64_t N_TASK_LEAVE_ANY_VEHICLE             = 0xC090DDB8AFB2AB20ULL;
+static constexpr uint64_t N_TASK_ENTER_VEHICLE                 = 0xB92F63573DF1AF55ULL;
+static constexpr uint64_t N_TASK_GO_TO_COORD_ANY_MEANS         = 0x8705C177A43BB734ULL;
+static constexpr uint64_t N_TASK_TURN_PED_TO_FACE_COORD        = 0xF53C7A8EE2256CF5ULL;
+static constexpr uint64_t N_TASK_START_SCENARIO_IN_PLACE_HASH  = 0xEDD6EAB0ADB4ABC9ULL;
+static constexpr uint64_t N_TASK_VEHICLE_DRIVE_WANDER          = 0x62CC82FFB7FEBD6AULL;
 static constexpr uint64_t N_IS_LAW_INCIDENT_ACTIVE             = 0xEA75345552BFE39CULL;
 static constexpr uint64_t N_DISABLE_CONTROL_ACTION             = 0xF863094301664992ULL;
+static constexpr uint64_t N_IS_CONTROL_JUST_PRESSED            = 0xE224B6D0A7FBE8EFULL;
 static constexpr uint64_t N_END_LAW_RESPONSE_FOR_PED           = 0x9016459C981FF906ULL;
 static constexpr uint64_t N_CLEAR_CRIME_RECORD_FOR_PED         = 0xDE5E897C76041647ULL;
 static constexpr uint64_t N_DELETE_INCIDENT                    = 0x9551F511A302F0F2ULL;
-static constexpr uint64_t N_CANCEL_ALL_POLICE_REPORTS          = 0x898F4E904B06F050ULL;
+static constexpr uint64_t N_IS_INCIDENT_VALID                  = 0x2BEDDB95C60D4E45ULL;
+static constexpr uint64_t N_SET_INCIDENT_DISPATCH_ENABLED      = 0x37C62CA51CFFFBFFULL;
+static constexpr uint64_t N_CREATE_INCIDENT_WITH_PED           = 0x4E6568CC610F8304ULL;
+static constexpr uint64_t N_IS_PED_IN_ANY_VEHICLE              = 0xE2DA35F466854298ULL;
+static constexpr uint64_t N_GET_VEHICLE_PED_IS_IN              = 0xE5D157829F6B52FEULL;
+static constexpr uint64_t N_GET_PED_IN_VEHICLE_SEAT            = 0x8F49AC9944BF22DDULL;
+static constexpr uint64_t N_GET_CLOSEST_VEHICLE_NODE_HEADING   = 0x34DBCCABDC3002B3ULL;
+static constexpr uint64_t N_SET_VEHICLE_SIREN                  = 0xBF8DB1700AE93DC1ULL;
+static constexpr uint64_t N_SET_VEHICLE_ACT_AS_IF_SIREN_ON     = 0x313396396BBC68B5ULL;
+static constexpr uint64_t N_SET_VEHICLE_SPECIAL_LIGHTS         = 0x1B9107B9A2DDFF65ULL;
+static constexpr uint64_t N_SET_VEHICLE_HAS_MUTED_SIRENS       = 0xA8F21F3C1960BF50ULL;
+static constexpr uint64_t N_SET_SIREN_WITH_NO_DRIVER           = 0x4691430DE010F97CULL;
+static constexpr uint64_t N_SET_SIREN_BYPASS_MP_DRIVER_CHECK   = 0x04D0F85B323D4C0BULL;
+static constexpr uint64_t N_APPLY_VEHICLE_PRESET_BY_HASH       = 0x6641A3E95C5A9BCFULL;
+static constexpr uint64_t N_SET_ENTITY_LOAD_COLLISION_FLAG     = 0x12B7F8D164611CE5ULL;
+static constexpr uint64_t N_SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLL = 0x09FD360B8BF34B0CULL;
+static constexpr uint64_t N_GET_NTH_CLOSEST_VEH_NODE_ID_WITH_HEADING = 0x58088992BEEB1557ULL;
+static constexpr uint64_t N_GET_SPAWN_COORDS_FOR_VEHICLE_NODE  = 0xA4747B395C86E46EULL;
+static constexpr uint64_t N_GET_VEHICLE_NODE_IS_GPS_ALLOWED    = 0xB3A68B1C60FDF6F6ULL;
+static constexpr uint64_t N_GET_VEHICLE_NODE_IS_SWITCHED_OFF   = 0x2083D368D7ACC242ULL;
+static constexpr uint64_t N_TASK_VEHICLE_DRIVE_TO_COORD        = 0x9A6288581D5D55D0ULL;
+
+static constexpr uint32_t DRIVING_STYLE_EMERGENCY = 787004u;
 
 static constexpr uint32_t Joaat(const char* s) {
     uint32_t h = 0;
@@ -199,36 +256,27 @@ static inline void PushEntity(const EntityRef& e) {
     vh::nativePush64(e.hi);
 }
 
+static inline void PushInt(int v) {
+    vh::nativePush64(static_cast<uint64_t>(static_cast<int64_t>(v)));
+}
+
+static inline void PushBool(bool v) {
+    vh::nativePush64(v ? 1ULL : 0ULL);
+}
+
 static inline void PushFloat(float f) {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
     vh::nativePush64(static_cast<uint64_t>(bits));
 }
 
-static inline void NativeEndLawResponseForPed(const EntityRef& e) {
-    if (!e.Valid()) return;
-    vh::nativeInit(N_END_LAW_RESPONSE_FOR_PED);
-    PushEntity(e);
-    vh::nativeCall();
-}
-
-static inline void NativeClearCrimeRecordForPed(const EntityRef& e) {
-    if (!e.Valid()) return;
-    vh::nativeInit(N_CLEAR_CRIME_RECORD_FOR_PED);
-    PushEntity(e);
-    vh::nativeCall();
-}
-
-static inline void NativeDeleteIncident(int incidentId) {
-    if (incidentId <= 0) return;
-    vh::nativeInit(N_DELETE_INCIDENT);
-    vh::nativePush64(static_cast<uint64_t>(static_cast<int64_t>(incidentId)));
-    vh::nativeCall();
-}
-
-static inline void NativeCancelAllPoliceReports() {
-    vh::nativeInit(N_CANCEL_ALL_POLICE_REPORTS);
-    vh::nativeCall();
+static inline void PushVec3(const Vec3& v) {
+    uint32_t ux = 0, uy = 0, uz = 0;
+    std::memcpy(&ux, &v.x, 4);
+    std::memcpy(&uy, &v.y, 4);
+    std::memcpy(&uz, &v.z, 4);
+    vh::nativePush64((static_cast<uint64_t>(uy) << 32) | static_cast<uint64_t>(ux));
+    vh::nativePush64(static_cast<uint64_t>(uz));
 }
 
 static EntityRef GetPlayerPed() {
@@ -241,19 +289,6 @@ static EntityRef GetSecondaryPlayerPed() {
     vh::nativeInit(N_SECONDARY_PLAYER_PED);
     uint64_t* r = vh::nativeCall();
     return r ? EntityRef{r[0], r[1]} : EntityRef{0, 0};
-}
-
-static uint64_t GetPlayerIndex() {
-    vh::nativeInit(N_GET_PLAYER_INDEX);
-    uint64_t* r = vh::nativeCall();
-    return r ? r[0] : 0;
-}
-
-static int GetPedWantedLevel(const EntityRef& e) {
-    vh::nativeInit(N_GET_PLAYER_WANTED_LVL);
-    PushEntity(e);
-    uint64_t* r = vh::nativeCall();
-    return r ? static_cast<int>(static_cast<int32_t>(r[0])) : 0;
 }
 
 static bool DoesEntityExist(const EntityRef& e) {
@@ -313,35 +348,6 @@ static uint32_t GetPedRelGroupDefault(const EntityRef& e) {
     return r ? static_cast<uint32_t>(r[0]) : 0;
 }
 
-static bool IsLawIncidentActive(const EntityRef& e) {
-    vh::nativeInit(N_IS_LAW_INCIDENT_ACTIVE);
-    PushEntity(e);
-    vh::nativePush64(0ULL);
-    vh::nativePush64(0ULL);
-    uint64_t* r = vh::nativeCall();
-    return r && (r[0] & 0xFF) != 0;
-}
-
-static void SetTimeScale(float scale) {
-    vh::nativeInit(N_SET_TIME_SCALE);
-    PushFloat(scale);
-    vh::nativeCall();
-}
-
-static void FreezeEntityPosition(const EntityRef& e, bool frozen) {
-    vh::nativeInit(N_FREEZE_ENTITY_POSITION);
-    PushEntity(e);
-    vh::nativePush64(frozen ? 1ULL : 0ULL);
-    vh::nativeCall();
-}
-
-static void DisablePlayerFiring(uint64_t playerIdx, bool disable) {
-    vh::nativeInit(N_DISABLE_PLAYER_FIRING);
-    vh::nativePush64(playerIdx);
-    vh::nativePush64(disable ? 1ULL : 0ULL);
-    vh::nativeCall();
-}
-
 static void DisableControlAction(int padIndex, uint32_t actionHash, bool disableRelated) {
     vh::nativeInit(N_DISABLE_CONTROL_ACTION);
     vh::nativePush64(static_cast<uint64_t>(padIndex));
@@ -350,79 +356,536 @@ static void DisableControlAction(int padIndex, uint32_t actionHash, bool disable
     vh::nativeCall();
 }
 
-// Verified GTA VI control action hashes (behaviour-checked PAD::DISABLE_CONTROL_ACTION @ 0x144BC94F0).
-// Calling with disableRelated=true also disables any other gameplay actions bound to the same physical button.
-static constexpr uint32_t kBlockedGameplayControls[] = {
-    // GTA VI script-verified menu & context hashes
-    Joaat("INPUT_GAME_MENU_ACCEPT"),
-    Joaat("INPUT_GAME_MENU_CANCEL"),
-    Joaat("INPUT_GAME_MENU_UP"),
-    Joaat("INPUT_GAME_MENU_DOWN"),
-    Joaat("INPUT_GAME_MENU_LEFT"),
-    Joaat("INPUT_GAME_MENU_RIGHT"),
-    Joaat("INPUT_CONTEXT_A"),
-    Joaat("INPUT_CONTEXT_B"),
-    // Standard frontend hashes
-    Joaat("INPUT_FRONTEND_ACCEPT"),
-    Joaat("INPUT_FRONTEND_CANCEL"),
-    Joaat("INPUT_FRONTEND_UP"),
-    Joaat("INPUT_FRONTEND_DOWN"),
-    Joaat("INPUT_FRONTEND_LEFT"),
-    Joaat("INPUT_FRONTEND_RIGHT"),
-    Joaat("INPUT_FRONTEND_RDOWN"),
-    Joaat("INPUT_FRONTEND_RRIGHT"),
-    Joaat("INPUT_FRONTEND_PAUSE"),
-    Joaat("INPUT_FRONTEND_PAUSE_ALTERNATE"),
-    // Gameplay actions overlapping A / B / D-Pad / LT / RT / Esc / Enter / Backspace
-    Joaat("INPUT_SPRINT"),
-    Joaat("INPUT_MELEE_ATTACK"),
-    Joaat("INPUT_MELEE_GRAPPLE"),
-    Joaat("INPUT_ATTACK"),
-    Joaat("INPUT_AIM"),
-    Joaat("INPUT_SCRIPT_LT"),
-    Joaat("INPUT_SCRIPT_RT"),
-    Joaat("INPUT_ENTER"),
-    Joaat("INPUT_VEH_EXIT"),
-    Joaat("INPUT_PHONE"),
-    Joaat("INPUT_DETONATE"),
-    Joaat("INPUT_PICKUP"),
-    Joaat("INPUT_SKIP_CUTSCENE"),
-    Joaat("INPUT_MINIGAME_QUIT"),
-    Joaat("INPUT_INTERACT_LOCKON"),
-    Joaat("INPUT_RELOAD"),
-    Joaat("INPUT_JUMP"),
-    Joaat("INPUT_COVER"),
-    Joaat("INPUT_VEH_CIN_CAM"),
-    Joaat("INPUT_CHARACTER_WHEEL"),
-    Joaat("INPUT_SELECT_WEAPON_UNARMED"),
-};
+static inline void NativeEndLawResponseForPed(const EntityRef& e) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_END_LAW_RESPONSE_FOR_PED);
+    PushEntity(e);
+    vh::nativeCall();
+}
 
-static constexpr uint32_t kBlockedFrontendControls[] = {
-    Joaat("INPUT_FRONTEND_PAUSE"),
-    Joaat("INPUT_FRONTEND_PAUSE_ALTERNATE"),
-    Joaat("INPUT_FRONTEND_CANCEL"),
-    Joaat("INPUT_FRONTEND_ACCEPT"),
-    Joaat("INPUT_GAME_MENU_CANCEL"),
-    Joaat("INPUT_GAME_MENU_ACCEPT"),
-};
+static inline void NativeClearCrimeRecordForPed(const EntityRef& e) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_CLEAR_CRIME_RECORD_FOR_PED);
+    PushEntity(e);
+    vh::nativeCall();
+}
 
-static void DisableMenuGameControls() {
-    for (uint32_t h : kBlockedGameplayControls) {
-        DisableControlAction(0, h, true);
+static inline void NativeDeleteIncident(int32_t incidentId) {
+    if (incidentId < 0) return;
+    vh::nativeInit(N_DELETE_INCIDENT);
+    PushInt(incidentId);
+    vh::nativeCall();
+}
+
+static inline bool NativeIsIncidentValid(int32_t incId, int32_t includeEnded = 0) {
+    if (incId < 0) return false;
+    vh::nativeInit(N_IS_INCIDENT_VALID);
+    PushInt(incId);
+    PushInt(includeEnded);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline void NativeSetIncidentDispatchEnabled(int32_t incId, bool enable) {
+    if (incId < 0) return;
+    vh::nativeInit(N_SET_INCIDENT_DISPATCH_ENABLED);
+    PushInt(incId);
+    PushInt(enable ? 1 : 0);
+    vh::nativeCall();
+}
+
+static inline Vec3 NativeGetEntityCoords(const EntityRef& e) {
+    Vec3 out{};
+    if (!e.Valid()) return out;
+    vh::nativeInit(N_GET_ENTITY_COORDS);
+    PushEntity(e);
+    vh::nativePush64(1ULL);
+    uint64_t* r = vh::nativeCall();
+    if (!r) return out;
+    uint32_t ux = static_cast<uint32_t>(r[0] & 0xFFFFFFFFULL);
+    uint32_t uy = static_cast<uint32_t>(r[0] >> 32);
+    uint32_t uz = static_cast<uint32_t>(r[1] & 0xFFFFFFFFULL);
+    std::memcpy(&out.x, &ux, 4);
+    std::memcpy(&out.y, &uy, 4);
+    std::memcpy(&out.z, &uz, 4);
+    return out;
+}
+
+static inline int32_t NativeGetEntityHealth(const EntityRef& e) {
+    if (!e.Valid()) return 0;
+    vh::nativeInit(N_GET_ENTITY_HEALTH);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int32_t>(r[0]) : 0;
+}
+
+static inline int32_t NativeGetEntityMaxHealth(const EntityRef& e) {
+    if (!e.Valid()) return 0;
+    vh::nativeInit(N_GET_ENTITY_MAX_HEALTH);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int32_t>(r[0]) : 0;
+}
+
+static inline void NativeSetEntityHealth(const EntityRef& e, int32_t hp) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_HEALTH);
+    PushEntity(e);
+    PushInt(hp);
+    PushEntity({0, 0});
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline bool NativeIsLawIncidentActive(const EntityRef& e) {
+    if (!e.Valid()) return false;
+    vh::nativeInit(N_IS_LAW_INCIDENT_ACTIVE);
+    PushEntity(e);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline int NativeGetNumberOfFiresInRange(const Vec3& pos, float radius) {
+    vh::nativeInit(N_GET_NUMBER_OF_FIRES_IN_RANGE);
+    PushVec3(pos);
+    PushFloat(radius);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int>(r[0]) : 0;
+}
+
+static inline bool NativeGetClosestFirePos(const Vec3& pos, Vec3& outPos) {
+    alignas(16) float out4[4] = {};
+    vh::nativeInit(N_GET_CLOSEST_FIRE_POS);
+    vh::nativePush64(reinterpret_cast<uint64_t>(out4));
+    PushVec3(pos);
+    uint64_t* r = vh::nativeCall();
+    bool ok = r && (r[0] & 0xFF) != 0;
+    if (ok) {
+        outPos = Vec3{out4[0], out4[1], out4[2]};
     }
-    for (uint32_t h : kBlockedFrontendControls) {
-        DisableControlAction(2, h, true);
+    return ok;
+}
+
+static inline void NativeSetEntityAsNoLongerNeeded(EntityRef e) {
+    if (!e.Valid()) return;
+    EntityRef copy = e;
+    vh::nativeInit(N_SET_ENTITY_AS_NO_LONGER_NEEDED);
+    vh::nativePush64(reinterpret_cast<uint64_t>(&copy));
+    vh::nativeCall();
+}
+
+static inline void NativeSetEntityVisible(const EntityRef& e, bool vis) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_VISIBLE);
+    PushEntity(e);
+    PushBool(vis);
+    vh::nativeCall();
+}
+
+static inline void NativeSetEntityAlpha(const EntityRef& e, int alpha) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_ALPHA);
+    PushEntity(e);
+    PushInt(alpha);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline void NativeSetBlockingNonTempEvents(const EntityRef& e, bool on) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_BLOCKING_NON_TEMP_EVENTS);
+    PushEntity(e);
+    PushBool(on);
+    vh::nativeCall();
+}
+
+static inline void NativeSetPedIntoVehicle(const EntityRef& ped, const EntityRef& veh, int seat) {
+    if (!ped.Valid() || !veh.Valid()) return;
+    vh::nativeInit(N_SET_PED_INTO_VEHICLE);
+    PushEntity(ped);
+    PushEntity(veh);
+    PushInt(seat);
+    vh::nativeCall();
+}
+
+static inline void NativeSetVehicleEngineOn(const EntityRef& veh, bool on, bool instantly, bool disableAutoStart) {
+    if (!veh.Valid()) return;
+    vh::nativeInit(N_SET_VEHICLE_ENGINE_ON);
+    PushEntity(veh);
+    PushBool(on);
+    PushBool(instantly);
+    PushBool(disableAutoStart);
+    vh::nativeCall();
+}
+
+static inline bool NativeSetVehicleOnGroundProperly(const EntityRef& veh) {
+    if (!veh.Valid()) return false;
+    vh::nativeInit(N_SET_VEHICLE_ON_GROUND_PROPERLY);
+    PushEntity(veh);
+    vh::nativePush64(0ULL);
+    PushInt(0);
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline void NativeSetVehicleForwardSpeed(const EntityRef& veh, float speed) {
+    if (!veh.Valid()) return;
+    vh::nativeInit(N_SET_VEHICLE_FORWARD_SPEED);
+    PushEntity(veh);
+    PushFloat(speed);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline int NativeGetVehicleMaxPassengers(const EntityRef& veh) {
+    if (!veh.Valid()) return 0;
+    vh::nativeInit(N_GET_VEHICLE_MAX_PASSENGERS);
+    PushEntity(veh);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int>(r[0]) : 0;
+}
+
+static inline void NativeClearPedTasks(const EntityRef& ped) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_CLEAR_PED_TASKS);
+    PushEntity(ped);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline void NativeTaskLeaveAnyVehicle(const EntityRef& ped, int delayMs, int flags) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_TASK_LEAVE_ANY_VEHICLE);
+    PushEntity(ped);
+    PushInt(delayMs);
+    PushInt(flags);
+    vh::nativeCall();
+}
+
+static inline void NativeTaskEnterVehicle(const EntityRef& ped, const EntityRef& veh,
+                                          int timeoutMs, int seat, float speed, int flags) {
+    if (!ped.Valid() || !veh.Valid()) return;
+    vh::nativeInit(N_TASK_ENTER_VEHICLE);
+    PushEntity(ped);
+    PushEntity(veh);
+    PushInt(timeoutMs);
+    PushInt(seat);
+    PushFloat(speed);
+    PushInt(flags);
+    vh::nativeCall();
+}
+
+static inline void NativeTaskGoToCoordAnyMeans(const EntityRef& ped, const Vec3& pos, float speed) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_TASK_GO_TO_COORD_ANY_MEANS);
+    PushEntity(ped);
+    PushVec3(pos);
+    PushFloat(speed);
+    PushEntity({0, 0});
+    vh::nativePush64(0ULL);
+    PushInt(0);
+    PushFloat(-1.0f);
+    vh::nativeCall();
+}
+
+static inline void NativeTaskTurnPedToFaceCoord(const EntityRef& ped, const Vec3& pos, int durationMs) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_TASK_TURN_PED_TO_FACE_COORD);
+    PushEntity(ped);
+    PushVec3(pos);
+    PushInt(durationMs);
+    vh::nativeCall();
+}
+
+static inline void NativeTaskStartScenarioInPlaceHash(const EntityRef& ped, uint32_t scenarioHash, float headingRad) {
+    if (!ped.Valid()) return;
+    vh::nativeInit(N_TASK_START_SCENARIO_IN_PLACE_HASH);
+    PushEntity(ped);
+    vh::nativePush64(static_cast<uint64_t>(scenarioHash));
+    PushInt(-1);
+    vh::nativePush64(1ULL);
+    vh::nativePush64(0ULL);
+    PushFloat(headingRad);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline void NativeTaskVehicleDriveWander(const EntityRef& ped, const EntityRef& veh,
+                                                float speed, uint32_t drivingStyle) {
+    if (!ped.Valid() || !veh.Valid()) return;
+    vh::nativeInit(N_TASK_VEHICLE_DRIVE_WANDER);
+    PushEntity(ped);
+    PushEntity(veh);
+    PushFloat(speed);
+    vh::nativePush64(static_cast<uint64_t>(drivingStyle));
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline bool NativeIsControlJustPressed(int padIndex, uint32_t controlHash) {
+    vh::nativeInit(N_IS_CONTROL_JUST_PRESSED);
+    PushInt(padIndex);
+    vh::nativePush64(static_cast<uint64_t>(controlHash));
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline void NativeStopEntityFire(const EntityRef& e) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_STOP_ENTITY_FIRE);
+    PushEntity(e);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    vh::nativeCall();
+}
+
+static inline void NativeStopFireInRange(const Vec3& pos, float radius) {
+    vh::nativeInit(N_STOP_FIRE_IN_RANGE);
+    PushVec3(pos);
+    PushFloat(radius);
+    vh::nativeCall();
+}
+
+static inline float NativeGetEntitySpeed(const EntityRef& e) {
+    if (!e.Valid()) return 0.0f;
+    vh::nativeInit(N_GET_ENTITY_SPEED);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    if (!r) return 0.0f;
+    uint32_t u = static_cast<uint32_t>(r[0]);
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline bool NativeIsEntityOnFire(const EntityRef& e) {
+    if (!e.Valid()) return false;
+    vh::nativeInit(N_IS_ENTITY_ON_FIRE);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline bool NativeIsPedFatallyInjured(const EntityRef& e) {
+    if (!e.Valid()) return false;
+    vh::nativeInit(N_IS_PED_FATALLY_INJURED);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline bool NativeWasPedKnockedOut(const EntityRef& e) {
+    if (!e.Valid()) return false;
+    vh::nativeInit(N_WAS_PED_KNOCKED_OUT);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline bool NativeIsPedRagdoll(const EntityRef& e) {
+    if (!e.Valid()) return false;
+    vh::nativeInit(N_IS_PED_RAGDOLL);
+    PushEntity(e);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline bool NativeIsPedInAnyVehicle(const EntityRef& e, bool atGetIn = false) {
+    if (!e.Valid()) return false;
+    vh::nativeInit(N_IS_PED_IN_ANY_VEHICLE);
+    PushEntity(e);
+    vh::nativePush64(atGetIn ? 1ULL : 0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r && (r[0] & 0xFF) != 0;
+}
+
+static inline EntityRef NativeGetVehiclePedIsIn(const EntityRef& ped, bool includeLast = false) {
+    if (!ped.Valid()) return {0, 0};
+    vh::nativeInit(N_GET_VEHICLE_PED_IS_IN);
+    PushEntity(ped);
+    vh::nativePush64(includeLast ? 1ULL : 0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r ? EntityRef{r[0], r[1]} : EntityRef{0, 0};
+}
+
+static inline EntityRef NativeGetPedInVehicleSeat(const EntityRef& veh, int seat) {
+    if (!veh.Valid()) return {0, 0};
+    vh::nativeInit(N_GET_PED_IN_VEHICLE_SEAT);
+    PushEntity(veh);
+    PushInt(seat);
+    uint64_t* r = vh::nativeCall();
+    return r ? EntityRef{r[0], r[1]} : EntityRef{0, 0};
+}
+
+static inline bool NativeGetClosestVehicleNodeWithHeading(const Vec3& nearPos, Vec3& outPos,
+                                                        float& outHeading, int nodeType = 1) {
+    alignas(16) float pos4[4] = {};
+    float hd = 0.0f;
+    vh::nativeInit(N_GET_CLOSEST_VEHICLE_NODE_HEADING);
+    PushVec3(nearPos);
+    vh::nativePush64(reinterpret_cast<uint64_t>(pos4));
+    vh::nativePush64(reinterpret_cast<uint64_t>(&hd));
+    PushInt(nodeType);
+    uint64_t* r = vh::nativeCall();
+    bool ok = r && ((r[0] & 0xFF) != 0);
+    if (ok) {
+        outPos = Vec3{pos4[0], pos4[1], pos4[2]};
+        outHeading = hd;
+    }
+    return ok;
+}
+
+static inline void NativeSetVehicleSiren(const EntityRef& veh, bool on, bool sound = true) {
+    if (!veh.Valid()) return;
+    vh::nativeInit(N_SET_VEHICLE_ACT_AS_IF_SIREN_ON);
+    PushEntity(veh);
+    PushBool(on);
+    vh::nativeCall();
+
+    vh::nativeInit(N_SET_VEHICLE_SIREN);
+    PushEntity(veh);
+    PushBool(on);
+    vh::nativeCall();
+
+    vh::nativeInit(N_SET_VEHICLE_SPECIAL_LIGHTS);
+    PushEntity(veh);
+    PushBool(on);
+    vh::nativeCall();
+
+    vh::nativeInit(N_SET_VEHICLE_HAS_MUTED_SIRENS);
+    PushEntity(veh);
+    PushBool(!(on && sound));
+    vh::nativeCall();
+
+    vh::nativeInit(N_SET_SIREN_WITH_NO_DRIVER);
+    PushEntity(veh);
+    PushBool(on);
+    vh::nativeCall();
+
+    if (on && sound) {
+        vh::nativeInit(N_SET_SIREN_BYPASS_MP_DRIVER_CHECK);
+        PushEntity(veh);
+        PushBool(true);
+        vh::nativeCall();
     }
 }
 
-static void MakeVirtualAnchorStealth(const EntityRef& e) {
-    if (!e.Valid() || !DoesEntityExist(e)) return;
+static inline void NativeApplyVehiclePresetByHash(const EntityRef& veh, uint32_t presetHash) {
+    if (!veh.Valid()) return;
+    vh::nativeInit(N_APPLY_VEHICLE_PRESET_BY_HASH);
+    PushEntity(veh);
+    vh::nativePush64(static_cast<uint64_t>(presetHash));
+    vh::nativeCall();
+}
 
+static inline void NativeSetEntityLoadCollisionFlag(const EntityRef& e, bool load) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_LOAD_COLLISION_FLAG);
+    PushEntity(e);
+    PushBool(load);
+    vh::nativeCall();
+}
+
+static inline void NativeSetEntityShouldFreezeWaitingOnCollision(const EntityRef& e, bool freeze) {
+    if (!e.Valid()) return;
+    vh::nativeInit(N_SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLL);
+    PushEntity(e);
+    PushBool(freeze);
+    vh::nativeCall();
+}
+
+static inline uint32_t NativeGetNthClosestVehicleNodeIdWithHeading(const Vec3& pos, int nth,
+                                                                   int nodeType = 1) {
+    alignas(16) float outHd[4] = {};
+    alignas(16) int32_t outLanes[4] = {};
+    vh::nativeInit(N_GET_NTH_CLOSEST_VEH_NODE_ID_WITH_HEADING);
+    PushVec3(pos);
+    PushInt(nth);
+    vh::nativePush64(reinterpret_cast<uint64_t>(outHd));
+    vh::nativePush64(reinterpret_cast<uint64_t>(outLanes));
+    PushInt(nodeType);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<uint32_t>(r[0]) : 0u;
+}
+
+static inline bool NativeGetSpawnCoordsForVehicleNode(uint32_t nodeId, const Vec3& towardsPos,
+                                                      Vec3& outPos, float& outHeading) {
+    alignas(16) float outPos4[4] = {};
+    alignas(16) float outHd4[4] = {};
+    vh::nativeInit(N_GET_SPAWN_COORDS_FOR_VEHICLE_NODE);
+    vh::nativePush64(static_cast<uint64_t>(nodeId));
+    PushVec3(towardsPos);
+    vh::nativePush64(reinterpret_cast<uint64_t>(outPos4));
+    vh::nativePush64(reinterpret_cast<uint64_t>(outHd4));
+    vh::nativeCall();
+    if (!std::isfinite(outPos4[0]) || !std::isfinite(outPos4[1]) || !std::isfinite(outPos4[2])) {
+        return false;
+    }
+    if (outPos4[0] == 0.0f && outPos4[1] == 0.0f && outPos4[2] == 0.0f) {
+        return false;
+    }
+    outPos = Vec3{outPos4[0], outPos4[1], outPos4[2]};
+    outHeading = std::isfinite(outHd4[0]) ? outHd4[0] : 0.0f;
+    return true;
+}
+
+static inline bool NativeGetVehicleNodeIsGpsAllowed(uint32_t nodeId) {
+    vh::nativeInit(N_GET_VEHICLE_NODE_IS_GPS_ALLOWED);
+    vh::nativePush64(static_cast<uint64_t>(nodeId));
+    uint64_t* r = vh::nativeCall();
+    return r && ((r[0] & 0xFF) != 0);
+}
+
+static inline bool NativeGetVehicleNodeIsSwitchedOff(uint32_t nodeId) {
+    vh::nativeInit(N_GET_VEHICLE_NODE_IS_SWITCHED_OFF);
+    vh::nativePush64(static_cast<uint64_t>(nodeId));
+    uint64_t* r = vh::nativeCall();
+    return r && (static_cast<int32_t>(r[0]) != 0);
+}
+
+static inline void NativeTaskVehicleDriveToCoord(const EntityRef& ped, const EntityRef& veh,
+                                                 const Vec3& coords, float speed,
+                                                 uint32_t drivingStyle, float stopRange) {
+    if (!ped.Valid() || !veh.Valid()) return;
+    vh::nativeInit(N_TASK_VEHICLE_DRIVE_TO_COORD);
+    PushEntity(ped);
+    PushEntity(veh);
+    PushVec3(coords);
+    PushFloat(speed);
+    PushInt(0);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(static_cast<uint64_t>(drivingStyle));
+    PushFloat(stopRange);
+    PushFloat(0.0f);
+    vh::nativeCall();
+}
+
+static inline void NativeSetEntityAsMissionEntity(const EntityRef& e, bool p1 = true, bool p2 = true) {
+    if (!e.Valid()) return;
     vh::nativeInit(N_SET_ENTITY_AS_MISSION_ENTITY);
     PushEntity(e);
-    vh::nativePush64(1ULL);
-    vh::nativePush64(1ULL);
+    vh::nativePush64(p1 ? 1ULL : 0ULL);
+    vh::nativePush64(p2 ? 1ULL : 0ULL);
     vh::nativeCall();
+}
+
+static inline int32_t NativeCreateIncidentWithPed(const EntityRef& ped) {
+    if (!ped.Valid()) return -1;
+    vh::nativeInit(N_CREATE_INCIDENT_WITH_PED);
+    PushEntity(ped);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    uint64_t* r = vh::nativeCall();
+    return r ? static_cast<int32_t>(r[0]) : -1;
+}
+
+static void MakeVirtualAnchorStealth(const EntityRef& e, bool invincible = true) {
+    if (!e.Valid() || !DoesEntityExist(e)) return;
+    NativeSetEntityAsMissionEntity(e, true, true);
 
     vh::nativeInit(N_SET_ENTITY_VISIBLE);
     PushEntity(e);
@@ -448,10 +911,12 @@ static void MakeVirtualAnchorStealth(const EntityRef& e) {
     vh::nativePush64(0ULL);
     vh::nativeCall();
 
-    vh::nativeInit(N_SET_ENTITY_INVINCIBLE);
-    PushEntity(e);
-    vh::nativePush64(1ULL);
-    vh::nativeCall();
+    if (invincible) {
+        vh::nativeInit(N_SET_ENTITY_INVINCIBLE);
+        PushEntity(e);
+        vh::nativePush64(1ULL);
+        vh::nativeCall();
+    }
 
     vh::nativeInit(N_FREEZE_ENTITY_POSITION);
     PushEntity(e);
@@ -467,11 +932,7 @@ static void MakeVirtualAnchorStealth(const EntityRef& e) {
 static void DestroyVirtualAnchor(EntityRef& e) {
     if (!e.Valid()) return;
     if (DoesEntityExist(e)) {
-        vh::nativeInit(N_SET_ENTITY_AS_MISSION_ENTITY);
-        PushEntity(e);
-        vh::nativePush64(1ULL);
-        vh::nativePush64(1ULL);
-        vh::nativeCall();
+        NativeSetEntityAsMissionEntity(e, true, true);
 
         EntityRef tmp = e;
         vh::nativeInit(N_DELETE_PED);
@@ -538,59 +999,23 @@ static void Log(const char* fmt, ...) {
 // Configuration (callVCPD.ini)
 // ============================================================================
 struct Config {
-    int   enabled              = 1;
-    int   notify               = 0;    // 0 = 无文字提示(默认); 1 = ViceHook 系统通知
-    int   debug                = 1;
-    int   initial_level        = 2;
-    int   startup_delay_ms     = 0;
-    int   block_controls       = 1;
-    int   close_block_grace_ms = 220;  // 关闭菜单且松开按键后的额外屏蔽尾时（毫秒），防止最后按键透传进游戏
-    DWORD open_key             = VK_F8;
-    int   dispatch_mode            = 1;    // 1 = 专用虚拟隐身锚点原地无目标调查蓝圈(玩家0星); 0 = 原版玩家通缉
-    int   blue_circle_scanner_audio = 1;   // 1 = 场上存在调查蓝圈时启用警察调度电台语音（玩家0星也可听见）
-    int   scanner_radio_mode       = 0;    // 0 = 自动, 1 = 常开, -1 = 关闭（局内切换时自动写回 callVCPD.ini）
-    float anchor_z_offset          = -8.0f;// 虚拟隐身锚点相对玩家地面的高度偏移（默认地下 8 米）
-    int   ui_mode                  = 1;    // 1 = 原生手机App图标[默认], 2 = 原生手机通讯录联系人, 3 = 原版2D覆盖菜单（三选一互斥）
-    char  icon_png[MAX_PATH]       = "callVCPD_icon.png";
+    int   enabled                    = 1;
+    int   startup_delay_ms           = 0;
+    int   blue_circle_scanner_audio  = 1;
+    int   scanner_radio_mode         = 0; // 0 = auto, 1 = force on, -1 = force off
+    float anchor_z_offset            = -8.0f;
+    float emergency_scan_radius      = 100.0f;
+    int   police_stay_seconds        = 25;
+    int   police_dispatch_level      = 1;
+    int   debug                      = 1;
+    char  icon_png[MAX_PATH]         = "Emercall_icon.png";
+    char  police_icon_png[MAX_PATH]  = "Emercall_police.png";
+    char  fire_icon_png[MAX_PATH]    = "Emercall_fire.png";
+    char  medical_icon_png[MAX_PATH] = "Emercall_medical.png";
 };
 
 static Config g_cfg;
 static char   g_config_path[MAX_PATH] = {};
-
-static DWORD ParseKeyName(const char* raw, DWORD fallback) {
-    if (!raw || !raw[0]) return fallback;
-    char s[64] = {};
-    size_t n = 0;
-    for (size_t i = 0; raw[i] && n + 1 < sizeof(s); ++i) {
-        unsigned char c = static_cast<unsigned char>(raw[i]);
-        if (!std::isspace(c)) s[n++] = static_cast<char>(std::toupper(c));
-    }
-    s[n] = '\0';
-    if (!s[0]) return fallback;
-
-    if (s[0] == 'F' && std::isdigit(static_cast<unsigned char>(s[1]))) {
-        int fn = std::atoi(s + 1);
-        if (fn >= 1 && fn <= 24) return static_cast<DWORD>(VK_F1 + (fn - 1));
-    }
-    if (std::strcmp(s, "PAGEUP") == 0 || std::strcmp(s, "PGUP") == 0 || std::strcmp(s, "PRIOR") == 0) return VK_PRIOR;
-    if (std::strcmp(s, "PAGEDOWN") == 0 || std::strcmp(s, "PGDN") == 0 || std::strcmp(s, "NEXT") == 0) return VK_NEXT;
-    if (std::strcmp(s, "HOME") == 0) return VK_HOME;
-    if (std::strcmp(s, "END") == 0) return VK_END;
-    if (std::strcmp(s, "INSERT") == 0 || std::strcmp(s, "INS") == 0) return VK_INSERT;
-    if (std::strcmp(s, "DELETE") == 0 || std::strcmp(s, "DEL") == 0) return VK_DELETE;
-    if (std::strcmp(s, "SPACE") == 0) return VK_SPACE;
-    if (std::strcmp(s, "TAB") == 0) return VK_TAB;
-    if (std::strcmp(s, "ESC") == 0 || std::strcmp(s, "ESCAPE") == 0) return VK_ESCAPE;
-    if (std::strcmp(s, "ENTER") == 0 || std::strcmp(s, "RETURN") == 0) return VK_RETURN;
-    if (std::strcmp(s, "BACKSPACE") == 0 || std::strcmp(s, "BACK") == 0) return VK_BACK;
-    if (n == 1 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9'))) {
-        return static_cast<DWORD>(s[0]);
-    }
-    char* end = nullptr;
-    unsigned long v = std::strtoul(s, &end, 0);
-    if (end != s && v > 0 && v < 256) return static_cast<DWORD>(v);
-    return fallback;
-}
 
 static HMODULE SelfModule() {
     HMODULE mod = nullptr;
@@ -603,12 +1028,6 @@ static HMODULE SelfModule() {
 static int GetIniInt(const char* key, int def) {
     if (!g_config_path[0]) return def;
     return static_cast<int>(GetPrivateProfileIntA("callVCPD", key, def, g_config_path));
-}
-
-static void SaveScannerRadioMode(int mode) {
-    if (!g_config_path[0]) return;
-    const char* val = (mode > 0) ? "1" : ((mode < 0) ? "-1" : "0");
-    WritePrivateProfileStringA("callVCPD", "scanner_radio_mode", val, g_config_path);
 }
 
 static float GetIniFloat(const char* key, float def) {
@@ -630,34 +1049,32 @@ static void LoadConfig() {
         std::snprintf(g_config_path, sizeof(g_config_path), "%scallVCPD.ini", path);
     }
 
-    g_cfg.enabled          = GetIniInt("enabled", g_cfg.enabled);
-    g_cfg.notify           = GetIniInt("notify", g_cfg.notify);
-    g_cfg.debug            = GetIniInt("debug", g_cfg.debug);
-    g_cfg.initial_level    = GetIniInt("initial_level", g_cfg.initial_level);
-    g_cfg.startup_delay_ms = GetIniInt("startup_delay_ms", g_cfg.startup_delay_ms);
-    g_cfg.block_controls            = GetIniInt("block_controls", g_cfg.block_controls);
-    g_cfg.close_block_grace_ms      = GetIniInt("close_block_grace_ms", g_cfg.close_block_grace_ms);
-    g_cfg.dispatch_mode             = GetIniInt("dispatch_mode", g_cfg.dispatch_mode);
+    g_cfg.enabled                   = GetIniInt("enabled", g_cfg.enabled);
+    g_cfg.startup_delay_ms          = GetIniInt("startup_delay_ms", g_cfg.startup_delay_ms);
     g_cfg.blue_circle_scanner_audio = GetIniInt("blue_circle_scanner_audio", g_cfg.blue_circle_scanner_audio);
     g_cfg.scanner_radio_mode        = GetIniInt("scanner_radio_mode", g_cfg.scanner_radio_mode);
     if (g_cfg.scanner_radio_mode > 0) g_cfg.scanner_radio_mode = 1;
     else if (g_cfg.scanner_radio_mode < 0) g_cfg.scanner_radio_mode = -1;
     g_cfg.anchor_z_offset           = GetIniFloat("anchor_z_offset", g_cfg.anchor_z_offset);
-    g_cfg.ui_mode                   = GetIniInt("ui_mode", g_cfg.ui_mode);
-    if (g_cfg.ui_mode < 1 || g_cfg.ui_mode > 3) g_cfg.ui_mode = 1;
-
-    if (g_config_path[0]) {
-        char keyBuf[64] = {};
-        GetPrivateProfileStringA("callVCPD", "open_key", "F8", keyBuf, sizeof(keyBuf), g_config_path);
-        g_cfg.open_key = ParseKeyName(keyBuf, VK_F8);
-        GetPrivateProfileStringA("callVCPD", "icon_png", "callVCPD_icon.png", g_cfg.icon_png, sizeof(g_cfg.icon_png), g_config_path);
-    }
-    if (g_cfg.initial_level < 1) g_cfg.initial_level = 1;
-    if (g_cfg.initial_level > 5) g_cfg.initial_level = 5;
-    if (g_cfg.close_block_grace_ms < 80)   g_cfg.close_block_grace_ms = 80;
-    if (g_cfg.close_block_grace_ms > 1000) g_cfg.close_block_grace_ms = 1000;
     if (g_cfg.anchor_z_offset < -30.0f) g_cfg.anchor_z_offset = -30.0f;
     if (g_cfg.anchor_z_offset > 0.0f)   g_cfg.anchor_z_offset = 0.0f;
+    g_cfg.emergency_scan_radius     = GetIniFloat("emergency_scan_radius", g_cfg.emergency_scan_radius);
+    if (g_cfg.emergency_scan_radius < 20.0f)  g_cfg.emergency_scan_radius = 20.0f;
+    if (g_cfg.emergency_scan_radius > 250.0f) g_cfg.emergency_scan_radius = 250.0f;
+    g_cfg.police_stay_seconds       = GetIniInt("police_stay_seconds", g_cfg.police_stay_seconds);
+    if (g_cfg.police_stay_seconds < 5)   g_cfg.police_stay_seconds = 5;
+    if (g_cfg.police_stay_seconds > 180) g_cfg.police_stay_seconds = 180;
+    g_cfg.police_dispatch_level     = GetIniInt("police_dispatch_level", g_cfg.police_dispatch_level);
+    if (g_cfg.police_dispatch_level < 1) g_cfg.police_dispatch_level = 1;
+    if (g_cfg.police_dispatch_level > 5) g_cfg.police_dispatch_level = 5;
+    g_cfg.debug                     = GetIniInt("debug", g_cfg.debug);
+
+    if (g_config_path[0]) {
+        GetPrivateProfileStringA("callVCPD", "icon_png", "Emercall_icon.png", g_cfg.icon_png, sizeof(g_cfg.icon_png), g_config_path);
+        GetPrivateProfileStringA("callVCPD", "police_icon_png", "Emercall_police.png", g_cfg.police_icon_png, sizeof(g_cfg.police_icon_png), g_config_path);
+        GetPrivateProfileStringA("callVCPD", "fire_icon_png", "Emercall_fire.png", g_cfg.fire_icon_png, sizeof(g_cfg.fire_icon_png), g_config_path);
+        GetPrivateProfileStringA("callVCPD", "medical_icon_png", "Emercall_medical.png", g_cfg.medical_icon_png, sizeof(g_cfg.medical_icon_png), g_config_path);
+    }
 
     if (g_cfg.debug) {
         char tmp[MAX_PATH] = {};
@@ -668,23 +1085,23 @@ static void LoadConfig() {
         }
     }
 
-    Log("callVCPD 5.6 config: %s enabled=%d notify=%d initial_level=%d delay=%d open_key=0x%02X block_controls=%d close_grace=%dms dispatch_mode=%d scanner_audio=%d anchor_z=%.1fm ui_mode=%d icon_png=%s spawnPed=%d unloadReg=%d",
+    Log("callVCPD 6.4 (911 App) config: %s enabled=%d delay=%d scanner_audio=%d radio_mode=%d anchor_z=%.1fm scan_r=%.0fm police_lvl=%d police_stay=%ds icon=%s spawnPed=%d unloadReg=%d",
         g_config_path[0] ? g_config_path : "(defaults)",
-        g_cfg.enabled, g_cfg.notify, g_cfg.initial_level, g_cfg.startup_delay_ms,
-        static_cast<unsigned>(g_cfg.open_key), g_cfg.block_controls,
-        g_cfg.close_block_grace_ms, g_cfg.dispatch_mode, g_cfg.blue_circle_scanner_audio,
-        g_cfg.anchor_z_offset, g_cfg.ui_mode, g_cfg.icon_png,
+        g_cfg.enabled, g_cfg.startup_delay_ms,
+        g_cfg.blue_circle_scanner_audio, g_cfg.scanner_radio_mode,
+        g_cfg.anchor_z_offset, g_cfg.emergency_scan_radius,
+        g_cfg.police_dispatch_level, g_cfg.police_stay_seconds, g_cfg.icon_png,
         vh::spawnPed ? 1 : 0, vh::unloadHandlerRegister ? 1 : 0);
 }
 
 // ============================================================================
 // Engine Function Pointers (verified build 1794606036)
 // ============================================================================
-using FnResolveEntity    = uintptr_t (*)(EntityRef*);
-using FnBuildEntityRef   = EntityRef* (*)(void* pedObj, EntityRef* outRef, int mode);
-using FnSlotBool         = uint8_t (*)(uint32_t pedHandle);
-using FnSlotPtr          = void* (*)(uint32_t pedHandle);
-using FnIsPedACopEng     = bool (*)(void* lawComp, uint8_t);
+using FnResolveEntity   = uintptr_t (*)(EntityRef*);
+using FnBuildEntityRef  = EntityRef* (*)(void* pedObj, EntityRef* outRef, int mode);
+using FnSlotBool        = uint8_t (*)(uint32_t pedHandle);
+using FnSlotPtr         = void* (*)(uint32_t pedHandle);
+using FnIsPedACopEng    = bool (*)(void* lawComp, uint8_t);
 using FnAttachPedComp    = void* (*)(void* ecsMgr, void* pedObj);
 using FnGetPedIncident   = void* (*)(uint32_t pedHandle, int a2, int a3);
 using FnRaiseWanted      = void (*)(void* pedObj, int level, int flagA, int flagB, uint8_t attachDesc);
@@ -696,30 +1113,42 @@ using FnCrimeReportSetup = void* (*)(void* report, uint32_t crimeHash, void* sus
 using FnConvertPos       = void (*)(const float* inPos4, float* outPos4);
 using FnCrimeReportFin   = void (*)(void* report);
 using FnLawReportCrime   = void (*)(void* report, void* witness);
+using FnVehSpatialQuery  = int (*)(void* mgr, const float* pos4, float radius, VehSpatialEntry* out, int maxOut, bool flag);
+using FnVehResolveEntry  = void* (*)(uintptr_t key);
+using FnBuildVehRef      = EntityRef* (*)(void* vehObj, EntityRef* outRef, int mode);
+using FnFindIncById       = void* (*)(int32_t incId);
+using FnGetIncEntities   = int (*)(void* incPtr, void** outEnts, int maxEnts);
 
-static uintptr_t          g_gameBase          = 0;
-static bool               g_buildVerified     = false;
-static FnResolveEntity    g_fnResolve         = nullptr;
-static FnBuildEntityRef   g_fnBuildRef        = nullptr;
-static FnSlotPtr          g_fnGetLawComp      = nullptr;
-static FnIsPedACopEng     g_fnIsPedACop       = nullptr;
-static FnSlotBool         g_fnIsLocalPlayer   = nullptr;
-static FnSlotBool         g_fnIsPlayerCompanion = nullptr;
-static FnSlotBool         g_fnHasC4A          = nullptr;
-static FnSlotPtr          g_fnGetC4A          = nullptr;
-static FnSlotBool         g_fnHasC40          = nullptr;
-static FnAttachPedComp    g_fnAttachC4A       = nullptr;
-static FnAttachPedComp    g_fnAttachC40       = nullptr;
-static FnGetPedIncident   g_fnGetIncident     = nullptr;
-static FnRaiseWanted      g_fnRaiseWanted     = nullptr;
-static FnClearWanted      g_fnClearWanted     = nullptr;
-static FnWantedThreshold  g_fnThreshold       = nullptr;
-static FnResolveCrimeHash g_fnCrimeDescHash   = nullptr;
-static FnCrimeReportInit  g_fnReportInit      = nullptr;
-static FnCrimeReportSetup g_fnReportSetup     = nullptr;
-static FnConvertPos       g_fnConvertPos      = nullptr;
-static FnCrimeReportFin   g_fnReportFin       = nullptr;
-static FnLawReportCrime   g_fnReportCrime     = nullptr;
+static uintptr_t              g_gameBase            = 0;
+static bool                   g_buildVerified       = false;
+static FnResolveEntity        g_fnResolve           = nullptr;
+static FnBuildEntityRef       g_fnBuildRef          = nullptr;
+static FnSlotPtr              g_fnGetLawComp        = nullptr;
+static FnIsPedACopEng         g_fnIsPedACop         = nullptr;
+static FnSlotBool             g_fnIsLocalPlayer     = nullptr;
+static FnSlotBool             g_fnIsPlayerCompanion = nullptr;
+static FnSlotBool             g_fnHasC4A            = nullptr;
+static FnSlotPtr              g_fnGetC4A            = nullptr;
+static FnSlotBool             g_fnHasC40            = nullptr;
+static FnAttachPedComp        g_fnAttachC4A         = nullptr;
+static FnAttachPedComp        g_fnAttachC40         = nullptr;
+static FnGetPedIncident       g_fnGetIncident       = nullptr;
+static FnRaiseWanted          g_fnRaiseWanted       = nullptr;
+static FnClearWanted          g_fnClearWanted       = nullptr;
+static FnWantedThreshold      g_fnThreshold         = nullptr;
+static FnResolveCrimeHash     g_fnCrimeDescHash     = nullptr;
+static FnCrimeReportInit      g_fnReportInit        = nullptr;
+static FnCrimeReportSetup     g_fnReportSetup       = nullptr;
+static FnConvertPos           g_fnConvertPos        = nullptr;
+static FnCrimeReportFin       g_fnReportFin         = nullptr;
+static FnLawReportCrime       g_fnReportCrime       = nullptr;
+static FnVehSpatialQuery      g_fnVehSpatialQuery   = nullptr;
+static FnVehResolveEntry      g_fnVehResolveEntry   = nullptr;
+static FnBuildVehRef          g_fnBuildVehRef       = nullptr;
+static FnFindIncById          g_fnFindIncById       = nullptr;
+static FnGetIncEntities       g_fnGetIncEntities    = nullptr;
+using FnGetPedInjuryComp = void* (*)(uint32_t handle);
+static FnGetPedInjuryComp     g_fnGetPedInjuryComp  = nullptr;
 static bc_scanner::Controller g_scanner;
 static game_lang::Tracker     g_lang;
 
@@ -747,27 +1176,33 @@ static void InitEnginePointers() {
         return;
     }
 
-    g_fnResolve       = reinterpret_cast<FnResolveEntity>(g_gameBase + RVA_RESOLVE_ENTITY);
-    g_fnBuildRef      = reinterpret_cast<FnBuildEntityRef>(g_gameBase + RVA_BUILD_ENTITY_REF);
-    g_fnGetLawComp    = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_LAW_COMP);
-    g_fnIsPedACop     = reinterpret_cast<FnIsPedACopEng>(g_gameBase + RVA_IS_PED_A_COP);
-    g_fnIsLocalPlayer = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_LOCAL_PLAYER);
+    g_fnResolve           = reinterpret_cast<FnResolveEntity>(g_gameBase + RVA_RESOLVE_ENTITY);
+    g_fnBuildRef          = reinterpret_cast<FnBuildEntityRef>(g_gameBase + RVA_BUILD_ENTITY_REF);
+    g_fnGetLawComp        = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_LAW_COMP);
+    g_fnIsPedACop         = reinterpret_cast<FnIsPedACopEng>(g_gameBase + RVA_IS_PED_A_COP);
+    g_fnIsLocalPlayer     = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_LOCAL_PLAYER);
     g_fnIsPlayerCompanion = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_IS_PLAYER_COMPANION);
-    g_fnHasC4A        = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_HAS_PED_C4A);
-    g_fnGetC4A        = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_C4A);
-    g_fnHasC40        = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_HAS_PED_C40);
-    g_fnAttachC4A     = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C4A);
-    g_fnAttachC40     = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C40);
-    g_fnGetIncident   = reinterpret_cast<FnGetPedIncident>(g_gameBase + RVA_GET_PED_INCIDENT);
-    g_fnRaiseWanted   = reinterpret_cast<FnRaiseWanted>(g_gameBase + RVA_RAISE_WANTED);
-    g_fnClearWanted   = reinterpret_cast<FnClearWanted>(g_gameBase + RVA_CLEAR_WANTED);
-    g_fnThreshold     = reinterpret_cast<FnWantedThreshold>(g_gameBase + RVA_WANTED_THRESHOLD);
-    g_fnCrimeDescHash = reinterpret_cast<FnResolveCrimeHash>(g_gameBase + RVA_CRIME_DESC_HASH);
-    g_fnReportInit    = reinterpret_cast<FnCrimeReportInit>(g_gameBase + RVA_CRIME_REPORT_INIT);
-    g_fnReportSetup   = reinterpret_cast<FnCrimeReportSetup>(g_gameBase + RVA_CRIME_REPORT_SETUP);
-    g_fnConvertPos    = reinterpret_cast<FnConvertPos>(g_gameBase + RVA_CONVERT_POS);
-    g_fnReportFin      = reinterpret_cast<FnCrimeReportFin>(g_gameBase + RVA_CRIME_REPORT_FIN);
-    g_fnReportCrime    = reinterpret_cast<FnLawReportCrime>(g_gameBase + RVA_LAW_REPORT_CRIME);
+    g_fnHasC4A            = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_HAS_PED_C4A);
+    g_fnGetC4A            = reinterpret_cast<FnSlotPtr>(g_gameBase + RVA_GET_PED_C4A);
+    g_fnHasC40            = reinterpret_cast<FnSlotBool>(g_gameBase + RVA_HAS_PED_C40);
+    g_fnAttachC4A         = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C4A);
+    g_fnAttachC40         = reinterpret_cast<FnAttachPedComp>(g_gameBase + RVA_ATTACH_PED_C40);
+    g_fnGetIncident       = reinterpret_cast<FnGetPedIncident>(g_gameBase + RVA_GET_PED_INCIDENT);
+    g_fnGetPedInjuryComp  = reinterpret_cast<FnGetPedInjuryComp>(g_gameBase + RVA_GET_PED_INJURY_COMP);
+    g_fnRaiseWanted       = reinterpret_cast<FnRaiseWanted>(g_gameBase + RVA_RAISE_WANTED);
+    g_fnClearWanted       = reinterpret_cast<FnClearWanted>(g_gameBase + RVA_CLEAR_WANTED);
+    g_fnThreshold         = reinterpret_cast<FnWantedThreshold>(g_gameBase + RVA_WANTED_THRESHOLD);
+    g_fnCrimeDescHash     = reinterpret_cast<FnResolveCrimeHash>(g_gameBase + RVA_CRIME_DESC_HASH);
+    g_fnReportInit        = reinterpret_cast<FnCrimeReportInit>(g_gameBase + RVA_CRIME_REPORT_INIT);
+    g_fnReportSetup       = reinterpret_cast<FnCrimeReportSetup>(g_gameBase + RVA_CRIME_REPORT_SETUP);
+    g_fnConvertPos        = reinterpret_cast<FnConvertPos>(g_gameBase + RVA_CONVERT_POS);
+    g_fnReportFin         = reinterpret_cast<FnCrimeReportFin>(g_gameBase + RVA_CRIME_REPORT_FIN);
+    g_fnReportCrime       = reinterpret_cast<FnLawReportCrime>(g_gameBase + RVA_LAW_REPORT_CRIME);
+    g_fnVehSpatialQuery   = reinterpret_cast<FnVehSpatialQuery>(g_gameBase + RVA_VEH_SPATIAL_QUERY);
+    g_fnVehResolveEntry   = reinterpret_cast<FnVehResolveEntry>(g_gameBase + RVA_VEH_RESOLVE_ENTRY);
+    g_fnBuildVehRef       = reinterpret_cast<FnBuildVehRef>(g_gameBase + RVA_BUILD_VEH_REF);
+    g_fnFindIncById       = reinterpret_cast<FnFindIncById>(g_gameBase + RVA_FIND_INCIDENT_BY_ID);
+    g_fnGetIncEntities    = reinterpret_cast<FnGetIncEntities>(g_gameBase + RVA_GET_INCIDENT_ENTITIES);
     g_scanner.Init(g_gameBase);
 
     Log("callVCPD: GTA VI v1.0.2.1 verified (base=0x%llX ts=%u)",
@@ -840,154 +1275,59 @@ static void* EnsureNpcLawComponents(uintptr_t pedObj, uint32_t pedHandle) {
     return g_fnGetC4A(pedHandle);
 }
 
-// ============================================================================
-// Virtual Anchor Lifecycle Tracking (Zero Entity / C4A Leaks)
-// ============================================================================
-struct VirtualAnchor {
-    EntityRef ref{};
-    uint32_t  handle            = 0;
-    ULONGLONG createdMs         = 0;
-    bool      sawIncidentActive = false;
-};
+static uint64_t PickLoadedCivilianModelKey(const EntityRef& playerRef, uintptr_t playerVt) {
+    PoolMeta pp{};
+    if (!ReadPoolMeta(RVA_PED_POOL, pp)) return GetEntityModel(playerRef);
 
-static constexpr int MAX_ANCHORS = 4;
-static VirtualAnchor g_anchors[MAX_ANCHORS];
+    const EntityRef secondaryPed = GetSecondaryPlayerPed();
+    uint64_t fallbackKey = 0;
 
-static void RegisterVirtualAnchor(const EntityRef& ref, uint32_t handle, bool incidentAlreadyActive) {
-    // Clean any oldest/expired slot if full
-    int slot = -1;
-    for (int i = 0; i < MAX_ANCHORS; ++i) {
-        if (!g_anchors[i].ref.Valid()) {
-            slot = i;
-            break;
+    uint32_t limit = pp.count < 1024 ? pp.count : 1024;
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (pp.flags > 0x10000ULL && pp.mask != 0) {
+            uint32_t fl = 0;
+            if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+            if ((fl & pp.mask) != pp.mask) continue;
         }
+        uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
+        if (playerVt != 0) {
+            uintptr_t vt = 0;
+            if (!SafeReadT(pedObj, vt) || vt != playerVt) continue;
+        } else {
+            uint8_t etype = 0;
+            if (!SafeReadT(pedObj + 0x30, etype) || etype != 3) continue;
+        }
+        uint32_t handle = 0;
+        if (!SafeReadT(pedObj + 0x9C, handle) || handle == 0) continue;
+        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
+        if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
+        if (g_fnHasC4A && g_fnHasC4A(handle)) continue;
+
+        EntityRef ref{0, 0};
+        g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+        if (!ref.Valid() || ref == playerRef) continue;
+        if (secondaryPed.Valid() && ref == secondaryPed) continue;
+        if (!DoesEntityExist(ref) || IsPedDeadOrDying(ref) || IsPedAPlayer(ref)) continue;
+        if (IsPedACopFast(handle, ref) || !IsPedHuman(ref)) continue;
+
+        uint64_t key = GetEntityModel(ref);
+        if (key == 0) continue;
+
+        uint32_t rel = GetPedRelGroupDefault(ref);
+        if (rel == HASH_REL_CIVMALE || rel == HASH_REL_CIVFEMALE) {
+            return key;
+        }
+        if (fallbackKey == 0) fallbackKey = key;
     }
-    if (slot < 0) {
-        // Evict oldest anchor
-        slot = 0;
-        for (int i = 1; i < MAX_ANCHORS; ++i) {
-            if (g_anchors[i].createdMs < g_anchors[slot].createdMs) slot = i;
-        }
-        Log("callVCPD: evicting oldest virtual anchor (slot %d)", slot);
-        DestroyVirtualAnchor(g_anchors[slot].ref);
-        g_anchors[slot] = {};
-    }
-    g_anchors[slot].ref               = ref;
-    g_anchors[slot].handle            = handle;
-    g_anchors[slot].createdMs         = GetTickCount64();
-    g_anchors[slot].sawIncidentActive = incidentAlreadyActive;
-}
 
-static void MaintainVirtualAnchors(ULONGLONG now) {
-    for (int i = 0; i < MAX_ANCHORS; ++i) {
-        VirtualAnchor& a = g_anchors[i];
-        if (!a.ref.Valid()) continue;
-
-        if (!DoesEntityExist(a.ref)) {
-            a = {};
-            continue;
-        }
-
-        // Re-assert stealth flags periodically just in case the engine resets visibility/freeze
-        MakeVirtualAnchorStealth(a.ref);
-
-        bool active = IsLawIncidentActive(a.ref);
-        if (active) {
-            a.sawIncidentActive = true;
-        }
-
-        ULONGLONG age = now - a.createdMs;
-        bool expired = (a.sawIncidentActive && !active && age > 3000) ||
-                       (!a.sawIncidentActive && age > 15000) ||
-                       (age > 300000);
-        if (expired) {
-            Log("callVCPD: cleaning up virtual anchor slot=%d (age=%llums sawInc=%d active=%d)",
-                i, (unsigned long long)age, a.sawIncidentActive ? 1 : 0, active ? 1 : 0);
-            DestroyVirtualAnchor(a.ref);
-            a = {};
-        }
-    }
-}
-
-static void CancelVirtualAnchorIncident(VirtualAnchor& a) {
-    if (!a.ref.Valid()) {
-        a = {};
-        return;
-    }
-    if (DoesEntityExist(a.ref)) {
-        const bool beforeInc = IsLawIncidentActive(a.ref);
-        EntityRef refCopy = a.ref;
-        uintptr_t anchorObj = g_fnResolve ? g_fnResolve(&refCopy) : 0;
-        int32_t incId = -1;
-        if (g_fnGetIncident && a.handle != 0) {
-            void* inc = g_fnGetIncident(a.handle, 0, 0);
-            if (inc) {
-                SafeReadT(reinterpret_cast<uintptr_t>(inc) + 0x2C2C, incId);
-            }
-        }
-
-        NativeEndLawResponseForPed(a.ref);
-        NativeClearCrimeRecordForPed(a.ref);
-        if (g_fnClearWanted && anchorObj > 0x10000ULL) {
-            g_fnClearWanted(reinterpret_cast<void*>(anchorObj));
-        }
-        if (incId > 0) {
-            NativeDeleteIncident(incId);
-        }
-
-        const bool afterInc = IsLawIncidentActive(a.ref);
-        Log("callVCPD: cancel anchor handle=0x%08X incId=%d beforeInc=%d afterInc=%d",
-            a.handle, incId, beforeInc ? 1 : 0, afterInc ? 1 : 0);
-
-        DestroyVirtualAnchor(a.ref);
-    }
-    a = {};
-}
-
-static void CleanupAllVirtualAnchors() {
-    for (int i = 0; i < MAX_ANCHORS; ++i) {
-        if (g_anchors[i].ref.Valid()) {
-            CancelVirtualAnchorIncident(g_anchors[i]);
-        }
-    }
-}
-
-static int CountActiveLawIncidents();
-static void MaintainBlueCircleScanner(ULONGLONG now);
-
-static int CancelAllAlertsAndAnchors(ULONGLONG now) {
-    int cleared = 0;
-    for (int i = 0; i < MAX_ANCHORS; ++i) {
-        if (g_anchors[i].ref.Valid()) {
-            CancelVirtualAnchorIncident(g_anchors[i]);
-            ++cleared;
-        }
-    }
-    if (g_cfg.dispatch_mode == 0) {
-        EntityRef player = GetPlayerPed();
-        if (player.Valid() && GetPedWantedLevel(player) > 0) {
-            NativeEndLawResponseForPed(player);
-            NativeClearCrimeRecordForPed(player);
-            EntityRef refCopy = player;
-            uintptr_t pObj = g_fnResolve ? g_fnResolve(&refCopy) : 0;
-            if (g_fnClearWanted && pObj > 0x10000ULL) {
-                g_fnClearWanted(reinterpret_cast<void*>(pObj));
-            }
-            ++cleared;
-        }
-    }
-    if (cleared > 0) {
-        NativeCancelAllPoliceReports();
-        MaintainBlueCircleScanner(now);
-        Log("callVCPD: cancelled %d alert(s) (activeIncidents=%d)", cleared, CountActiveLawIncidents());
-    }
-    return cleared;
+    if (fallbackKey != 0) return fallbackKey;
+    return GetEntityModel(playerRef);
 }
 
 // ============================================================================
-// Blue-Circle Police Dispatch Scanner Audio (mode=2 while any blue circle lives)
+// Emergency Dispatch Scanner Audio (mode=2 for Police=1, Fire=2, Medical=3)
 // ============================================================================
-static int CountActiveLawIncidents() {
+static int CountActiveEmergencyIncidents() {
     if (!g_buildVerified) return 0;
     PoolMeta lp{};
     if (!ReadPoolMeta(RVA_LAW_INCIDENT_POOL, lp)) return 0;
@@ -1000,42 +1340,29 @@ static int CountActiveLawIncidents() {
             if ((fl & lp.mask) != lp.mask) continue;
         }
         uintptr_t zone = lp.base + static_cast<uintptr_t>(i) * lp.stride;
-        int32_t state = 0;
-        if (SafeReadT(zone + 0x2B58, state) && state == 1) {
+        int32_t incType = 0;
+        if (SafeReadT(zone + 0x2B58, incType) && (incType == 1 || incType == 2 || incType == 3)) {
             ++active;
         }
     }
     return active;
 }
 
-static bool HasActiveOrPendingVirtualAnchor(ULONGLONG now) {
-    for (int i = 0; i < MAX_ANCHORS; ++i) {
-        const VirtualAnchor& a = g_anchors[i];
-        if (!a.ref.Valid()) continue;
-        if (!DoesEntityExist(a.ref)) continue;
-        if (IsLawIncidentActive(a.ref)) return true;
-        if ((now - a.createdMs) < 5000) return true;
-    }
-    return false;
-}
-
-static void EnableBlueCircleScannerAudio(ULONGLONG now, ULONGLONG holdMs, const char* reason) {
+static void EnableEmergencyScannerAudio(ULONGLONG now, ULONGLONG holdMs, const char* reason) {
     if (!g_cfg.blue_circle_scanner_audio || !g_buildVerified) return;
     int32_t prevMode = 0;
     uint8_t scannerEnabled = 0;
     if (g_scanner.Arm(now, holdMs, &prevMode, &scannerEnabled)) {
-        Log("callVCPD: police scanner 2D audio ENABLED (mode %d -> 2, scannerEnabled=%u, hold=%llums, reason=%s)",
+        Log("callVCPD: emergency scanner 2D audio ENABLED (mode %d -> 2, scannerEnabled=%u, hold=%llums, reason=%s)",
             prevMode, static_cast<unsigned>(scannerEnabled),
             static_cast<unsigned long long>(holdMs), reason ? reason : "?");
     }
 }
 
-// Route UpdateAmbientScannerChatter (0x14035E1C0) 3D world chatter -> 2D player scanner
-// when scanner_radio_mode=1 (manual force ON). Owned solely by callVCPD.asi.
-static constexpr uintptr_t RVA_AMB_SUBMIT_CALL    = 0x0035E2DEULL; // E8 7D 79 00 00 -> call 0x140365C60
-static constexpr uintptr_t RVA_AMB_SUBMIT_TARGET  = 0x00365C60ULL; // SubmitScannerReport
-static constexpr uintptr_t RVA_AMB_DIRECT_MOVR9   = 0x0035E62CULL; // 41 B9 01 00 00 00 (mov r9d, 1)
-static constexpr uintptr_t RVA_AMB_DIRECT_IMM     = 0x0035E62EULL; // 01=3D, 00=2D
+static constexpr uintptr_t RVA_AMB_SUBMIT_CALL    = 0x0035E2DEULL;
+static constexpr uintptr_t RVA_AMB_SUBMIT_TARGET  = 0x00365C60ULL;
+static constexpr uintptr_t RVA_AMB_DIRECT_MOVR9   = 0x0035E62CULL;
+static constexpr uintptr_t RVA_AMB_DIRECT_IMM     = 0x0035E62EULL;
 
 static uint8_t* g_amb2dStub       = nullptr;
 static bool     g_amb2dActive     = false;
@@ -1044,7 +1371,7 @@ static uint8_t  g_ambOrigCall[5]  = { 0xE8, 0x7D, 0x79, 0x00, 0x00 };
 
 static uint8_t* AllocNearExecutableStub(uintptr_t anchor, size_t size) {
     const uintptr_t gran = 0x10000ULL;
-    const uintptr_t maxDelta = 0x60000000ULL; // +-1.5GB fits rel32 safely
+    const uintptr_t maxDelta = 0x60000000ULL;
     const uintptr_t loBound = (anchor > maxDelta) ? (anchor - maxDelta) : gran;
     const uintptr_t hiBound = anchor + maxDelta;
 
@@ -1082,7 +1409,6 @@ static uint8_t* AllocNearExecutableStub(uintptr_t anchor, size_t size) {
 }
 
 static bool PatchCallRel32Atomic(uintptr_t callSite, int32_t rel32) {
-    // 0x0035E2DF..0x0035E2E2 stays inside one 64B cache line; opcode 0xE8 at callSite is unchanged.
     DWORD oldProt = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(callSite + 1), 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
         return false;
@@ -1144,7 +1470,6 @@ static void SetAmbientScanner2D(bool enable) {
                 Log("callVCPD: ambient 2D patch failed (AllocNearExecutableStub)");
                 return;
             }
-            // mov DWORD PTR [rcx+0x40], 0 ; jmp QWORD PTR [rip+0] ; dq targetAddr
             uint8_t stubCode[21] = {
                 0xC7, 0x41, 0x40, 0x00, 0x00, 0x00, 0x00,
                 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,
@@ -1167,7 +1492,7 @@ static void SetAmbientScanner2D(bool enable) {
         std::memcpy(&origRel32, g_ambOrigCall + 1, 4);
         if (PatchCallRel32Atomic(callSite, rel32) && PatchCodeByte(directImm, 0x00)) {
             g_amb2dActive = true;
-            Log("callVCPD: ambient dispatch radio 3D->2D ENABLED (ring+direct -> 2D player scanner)");
+            Log("callVCPD: ambient dispatch radio 3D->2D ENABLED");
         } else {
             PatchCallRel32Atomic(callSite, origRel32);
             PatchCodeByte(directImm, 0x01);
@@ -1180,7 +1505,7 @@ static void SetAmbientScanner2D(bool enable) {
         PatchCallRel32Atomic(callSite, origRel32);
         PatchCodeByte(directImm, 0x01);
         g_amb2dActive = false;
-        Log("callVCPD: ambient dispatch radio 3D->2D DISABLED (restored original 3D world audio)");
+        Log("callVCPD: ambient dispatch radio 3D->2D DISABLED");
     }
 }
 
@@ -1193,7 +1518,1738 @@ static void ShutdownAmbientScanner2D(bool freeStub) {
     }
 }
 
-static void MaintainBlueCircleScanner(ULONGLONG now) {
+static std::atomic<bool> g_stopRequested{false};
+
+// ============================================================================
+// Unified Native 911 Emergency Dispatch (Police Patrol / Fire / Medical)
+// ============================================================================
+namespace ems911 {
+    enum ServiceIdx : int {
+        SVC_POLICE  = 0,
+        SVC_FIRE    = 1,
+        SVC_MEDICAL = 2,
+    };
+
+    enum BtnState : int {
+        BTN_NORMAL       = 0,
+        BTN_EN_ROUTE     = 1,
+        BTN_NO_EMERGENCY = 2,
+    };
+
+    struct PoliceState {
+        bool      active            = false;
+        EntityRef anchorRef{};
+        uint32_t  anchorHandle      = 0;
+        int32_t   incidentId        = -1;
+        Vec3      targetPos{};
+        ULONGLONG dispatchedMs      = 0;
+        ULONGLONG lastPollMs        = 0;
+        ULONGLONG lastDiagMs        = 0;
+        ULONGLONG noEmergUntilMs    = 0;
+        bool      sawIncidentActive = false;
+    };
+
+    struct IncidentState {
+        bool      active         = false;
+        int32_t   incidentId     = -1;
+        EntityRef anchorRef{};
+        Vec3      targetPos{};
+        ULONGLONG dispatchedMs   = 0;
+        ULONGLONG lastPollMs     = 0;
+        ULONGLONG lastDiagMs     = 0;
+        ULONGLONG lastNudgeMs    = 0;
+        ULONGLONG lastImproveMs  = 0;
+        float     bestUnitDist   = 9999.0f;
+        ULONGLONG stalledSinceMs  = 0;
+        ULONGLONG anchorRemovedMs = 0;
+        ULONGLONG noEmergUntilMs  = 0;
+        bool      hasAccelerated  = false;
+    };
+
+    static constexpr uint64_t MODEL_FIRE_ENGINE        = 0x9F174535F0776A5BULL;
+    static constexpr uint32_t MODEL_FIRE_ENGINE_PRESET = 0xC924537Cu;
+    static constexpr uint64_t MODEL_FIRE_CREW[2]   = { 0x49CBEA11ECC603FCULL, 0x186203F95F2451F4ULL };
+    static constexpr uint32_t SCENARIO_HOSE_WORK   = 0x15354050u;
+    static constexpr uint32_t DRIVING_STYLE_NORMAL = 786603u;
+    static constexpr int      MAX_FIRE_CREW        = 4;
+
+    enum FirePhase : int {
+        FIRE_IDLE     = 0,
+        FIRE_EN_ROUTE = 1,
+        FIRE_ON_SCENE = 2,
+        FIRE_BOARDING = 3,
+    };
+
+    struct FireEngineState {
+        bool      active         = false;
+        FirePhase phase          = FIRE_IDLE;
+        EntityRef truckRef{};
+        EntityRef crew[MAX_FIRE_CREW]{};
+        int       crewCount      = 0;
+        bool      crewHosing[MAX_FIRE_CREW]{};
+        Vec3      callPos{};
+        Vec3      parkPos{};
+        bool      hasFireTarget  = false;
+        EntityRef targetEnt{};
+        Vec3      targetFirePos{};
+        int       suppressStep   = 0;
+        bool      didExtinguish  = false;
+        ULONGLONG dispatchedMs   = 0;
+        ULONGLONG phaseStartMs   = 0;
+        ULONGLONG lastPollMs     = 0;
+        ULONGLONG lastDriveCmdMs = 0;
+        ULONGLONG lastImproveMs  = 0;
+        float     bestDist       = 9999.0f;
+        ULONGLONG stalledSinceMs = 0;
+        ULONGLONG targetStartMs  = 0;
+        ULONGLONG lastSuppressMs = 0;
+        ULONGLONG sceneQuietMs   = 0;
+        ULONGLONG lastDiagMs      = 0;
+        ULONGLONG noEmergUntilMs  = 0;
+        bool      lightsRefreshed = false;
+    };
+
+    static PoliceState     g_police{};
+    static FireEngineState g_fire{};
+    static IncidentState   g_med{};
+
+    static inline float DistSq3(const Vec3& a, const Vec3& b) {
+        float dx = a.x - b.x;
+        float dy = a.y - b.y;
+        float dz = a.z - b.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    static inline float Dist3(const Vec3& a, const Vec3& b) {
+        return std::sqrt(DistSq3(a, b));
+    }
+
+    static bool IsAlivePed(const EntityRef& r) {
+        return r.Valid() && DoesEntityExist(r) && !IsEntityDead(r) && !IsPedDeadOrDying(r);
+    }
+
+    static bool IsAliveVehicle(const EntityRef& r) {
+        return r.Valid() && DoesEntityExist(r) && !IsEntityDead(r);
+    }
+
+    static int AccelerateIncidentResponse(int32_t incId, const char* tag) {
+        if (!g_buildVerified || !g_fnFindIncById || incId < 0) return 0;
+        void* inc = g_fnFindIncById(incId);
+        uintptr_t p = reinterpret_cast<uintptr_t>(inc);
+        if (p <= 0x10000) return 0;
+        uintptr_t resp = 0;
+        if (!SafeReadT(p + 0x2AB8, resp) || resp <= 0x10000) return 0;
+
+        int zeroedCount = 0;
+        float maxTimer = 0.0f;
+        for (int k = 0; k < 14; ++k) {
+            uintptr_t arrPtr = 0;
+            uint16_t cnt = 0;
+            if (!SafeReadT(resp + 0x10 + static_cast<uintptr_t>(k) * 0x10, arrPtr) || arrPtr <= 0x10000) continue;
+            if (!SafeReadT(resp + 0x18 + static_cast<uintptr_t>(k) * 0x10, cnt) || cnt == 0) continue;
+            if (cnt > 64) cnt = 64;
+            for (uint16_t i = 0; i < cnt; ++i) {
+                uintptr_t entry = arrPtr + static_cast<uintptr_t>(i) * 0x50;
+                uint8_t active = 0;
+                float timer = 0.0f;
+                if (!SafeReadT(entry + 0x44, active) || active != 1) continue;
+                if (!SafeReadT(entry + 0x2C, timer)) continue;
+                if (std::isfinite(timer) && timer > 0.25f && timer < 600.0f) {
+                    *reinterpret_cast<float*>(entry + 0x2C) = 0.0f;
+                    ++zeroedCount;
+                    if (timer > maxTimer) maxTimer = timer;
+                }
+            }
+        }
+        if (zeroedCount > 0) {
+            Log("callVCPD [911:%s]: accelerated dispatch (incId=%d zeroed=%d maxDelay=%.1fs)",
+                tag, incId, zeroedCount, maxTimer);
+        }
+        return zeroedCount;
+    }
+
+    static int CountBlockingSameTypeIncidents(int32_t myIncId, int32_t myType) {
+        if (!g_buildVerified || myType <= 0) return 0;
+        PoolMeta lp{};
+        if (!ReadPoolMeta(RVA_LAW_INCIDENT_POOL, lp) || lp.stride < 0x2C40) return 0;
+        int blocking = 0;
+        for (uint32_t i = 0; i < lp.count; ++i) {
+            if (lp.flags > 0x10000ULL && lp.mask != 0) {
+                uint32_t fl = 0;
+                if (!SafeReadT(lp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+                if ((fl & lp.mask) != lp.mask) continue;
+            }
+            uintptr_t zone = lp.base + static_cast<uintptr_t>(i) * lp.stride;
+            int32_t zId = -1;
+            int32_t zType = -1;
+            if (!SafeReadT(zone + 0x2C2C, zId) || zId == myIncId) continue;
+            if (!SafeReadT(zone + 0x2B58, zType) || zType != myType) continue;
+            int32_t zSquad = -1;
+            uint16_t zSpawn = 0;
+            SafeReadT(zone + 0x2928, zSquad);
+            SafeReadT(zone + 0x2918, zSpawn);
+            if (zSquad != -1 || zSpawn != 0) {
+                ++blocking;
+            }
+        }
+        return blocking;
+    }
+
+    static void LogIncidentDiag(const char* tag, int32_t incId, ULONGLONG elapsedMs,
+                                const Vec3* targetPos = nullptr) {
+        if (!g_buildVerified || !g_fnFindIncById || incId < 0) return;
+        void* inc = g_fnFindIncById(incId);
+        uintptr_t p = reinterpret_cast<uintptr_t>(inc);
+        if (p <= 0x10000) {
+            Log("callVCPD [911:%s:diag] incId=%d elapsed=%llums ptr=NULL",
+                tag, incId, static_cast<unsigned long long>(elapsedMs));
+            return;
+        }
+        uint32_t flags = 0;
+        int32_t incType = -1;
+        uint16_t numUnits = 0;
+        int32_t squad = -1;
+        uintptr_t cfgPtr = 0, respPtr = 0, ctx2AA0 = 0;
+        int32_t stage = -99;
+        SafeReadT(p + 0x2C20, flags);
+        SafeReadT(p + 0x2B58, incType);
+        SafeReadT(p + 0x20, numUnits);
+        SafeReadT(p + 0x2928, squad);
+        SafeReadT(p + 0x2AA8, cfgPtr);
+        SafeReadT(p + 0x2AB8, respPtr);
+        SafeReadT(p + 0x2AA0, ctx2AA0);
+        if (respPtr > 0x10000) SafeReadT(respPtr + 0x104, stage);
+        int blkSame = CountBlockingSameTypeIncidents(incId, incType);
+        Log("callVCPD [911:%s:diag] incId=%d elapsed=%llums type=%d flags=0x%08X numUnits=%u squad=%d stage=%d blkSame=%d cfg=0x%llX resp=0x%llX ctx2AA0=0x%llX",
+            tag, incId, static_cast<unsigned long long>(elapsedMs),
+            incType, flags, static_cast<unsigned>(numUnits), squad, stage, blkSame,
+            static_cast<unsigned long long>(cfgPtr),
+            static_cast<unsigned long long>(respPtr),
+            static_cast<unsigned long long>(ctx2AA0));
+
+        if (numUnits > 0 && g_fnGetIncEntities && g_fnBuildRef) {
+            void* ents[16] = {};
+            int n = g_fnGetIncEntities(inc, ents, 16);
+            if (n > 0) {
+                EntityRef player = GetPlayerPed();
+                Vec3 pPos = (player.Valid() && DoesEntityExist(player))
+                    ? NativeGetEntityCoords(player) : Vec3{};
+                char line[512] = {};
+                int off = std::snprintf(line, sizeof(line),
+                                        "callVCPD [911:%s:units] incId=%d ents=%d",
+                                        tag, incId, n);
+                int logged = 0;
+                for (int i = 0; i < n && logged < 4; ++i) {
+                    uintptr_t eAddr = reinterpret_cast<uintptr_t>(ents[i]);
+                    if (eAddr <= 0x10000) continue;
+                    uint8_t etype = 0;
+                    if (!SafeReadT(eAddr + 0x30, etype) || etype != 3) continue;
+                    uint32_t h = 0;
+                    SafeReadT(eAddr + 0x9C, h);
+                    EntityRef pRef{};
+                    g_fnBuildRef(ents[i], &pRef, 2);
+                    if (!pRef.Valid() || !DoesEntityExist(pRef)) continue;
+                    Vec3 uPos = NativeGetEntityCoords(pRef);
+                    bool inVeh = NativeIsPedInAnyVehicle(pRef, false);
+                    float spd = 0.0f;
+                    if (inVeh) {
+                        EntityRef v = NativeGetVehiclePedIsIn(pRef, false);
+                        if (v.Valid()) spd = NativeGetEntitySpeed(v);
+                    } else {
+                        spd = NativeGetEntitySpeed(pRef);
+                    }
+                    float dTgt = targetPos ? Dist3(uPos, *targetPos) : -1.0f;
+                    float dPlr = player.Valid() ? Dist3(uPos, pPos) : -1.0f;
+                    if (off > 0 && off < static_cast<int>(sizeof(line)) - 16) {
+                        off += std::snprintf(line + off, sizeof(line) - static_cast<size_t>(off),
+                                             " u%d(h=0x%X inVeh=%d spd=%.1f dTgt=%.1fm dPlr=%.1fm)",
+                                             logged, h, inVeh ? 1 : 0, spd, dTgt, dPlr);
+                    }
+                    ++logged;
+                }
+                if (logged > 0) {
+                    Log("%s", line);
+                }
+            }
+        }
+    }
+
+    static bool HasActiveDispatch() {
+        return g_police.active || g_fire.active || g_med.active;
+    }
+
+    static bool IsOurFireCrew(const EntityRef& ref) {
+        if (!ref.Valid()) return false;
+        for (int i = 0; i < g_fire.crewCount && i < MAX_FIRE_CREW; ++i) {
+            if (g_fire.crew[i].Valid() && g_fire.crew[i] == ref) return true;
+        }
+        return false;
+    }
+
+    static bool IsOurVirtualAnchor(const EntityRef& ref) {
+        return (g_police.anchorRef.Valid() && ref == g_police.anchorRef) ||
+               (g_med.anchorRef.Valid()    && ref == g_med.anchorRef);
+    }
+
+    static void CopyAnchorJurisdictionFromPlayer(uint32_t anchorHandle, uint32_t playerHandle) {
+        if (!g_fnGetC4A || anchorHandle == 0 || playerHandle == 0) return;
+        uintptr_t aC4a = reinterpret_cast<uintptr_t>(g_fnGetC4A(anchorHandle));
+        uintptr_t pC4a = reinterpret_cast<uintptr_t>(g_fnGetC4A(playerHandle));
+        if (aC4a <= 0x10000 || pC4a <= 0x10000) return;
+        uint32_t aj0 = 0;
+        SafeReadT(aC4a + 0xCC00, aj0);
+        if (aj0 == 0) {
+            uint32_t pj0 = 0, pj1 = 0;
+            if (SafeReadT(pC4a + 0xCC00, pj0) && pj0 != 0) {
+                *reinterpret_cast<uint32_t*>(aC4a + 0xCC00) = pj0;
+            }
+            if (SafeReadT(pC4a + 0xCC04, pj1) && pj1 != 0) {
+                *reinterpret_cast<uint32_t*>(aC4a + 0xCC04) = pj1;
+            }
+        }
+    }
+
+    static bool SubmitUnknownSuspectCrimeAtPos(uintptr_t anchorObj, void* c4a, int lvl,
+                                               const float worldPos4[4], uint32_t roomHash,
+                                               uint32_t& outCrimeHash, int& outDelta) {
+        alignas(16) uint8_t report[0x200] = {};
+        g_fnReportInit(report);
+
+        uint32_t desc[4] = { 0x1Eu, 0u, 0x8000u, 0u };
+        outCrimeHash = 0;
+        g_fnCrimeDescHash(&outCrimeHash, desc);
+
+        g_fnReportSetup(report, outCrimeHash, reinterpret_cast<void*>(anchorObj), nullptr, nullptr, nullptr);
+
+        std::memcpy(report + 0x140, worldPos4, 16);
+        *reinterpret_cast<uint32_t*>(report + 0xD8) = roomHash;
+
+        report[0x15C] = 5;
+        *reinterpret_cast<uint64_t*>(report + 0xE0) |= 0x8ULL;
+
+        int targetScore = g_fnThreshold(lvl);
+        if (targetScore < 100) targetScore = 100;
+        int curScore = 0;
+        SafeReadT(reinterpret_cast<uintptr_t>(c4a) + 0x5F28, curScore);
+        outDelta = targetScore - curScore;
+        if (outDelta < 100) outDelta = 100;
+        if (outDelta > 65535) outDelta = 65535;
+        *reinterpret_cast<uint16_t*>(report + 0x158) = static_cast<uint16_t>(outDelta);
+
+        g_fnReportFin(report);
+        g_fnReportCrime(report, nullptr);
+        return true;
+    }
+
+    static bool SpawnAnchorPedAtPos(const EntityRef& player, const Vec3& spawnPos,
+                                    bool invincible, EntityRef& outAnchor) {
+        outAnchor = {0, 0};
+        if (!g_buildVerified || !vh::spawnPed || !g_fnResolve || !player.Valid() || !DoesEntityExist(player)) {
+            return false;
+        }
+        EntityRef playerCopy = player;
+        uintptr_t playerObj = g_fnResolve(&playerCopy);
+        uintptr_t playerVt = 0;
+        if (playerObj > 0x10000) SafeReadT(playerObj, playerVt);
+
+        uint64_t modelKey = PickLoadedCivilianModelKey(player, playerVt);
+        if (modelKey == 0ULL) return false;
+
+        alignas(16) float spawnPos4[4] = { spawnPos.x, spawnPos.y, spawnPos.z, 0.0f };
+        EntityRef anchorRef{};
+        if (!vh::spawnPed(modelKey, spawnPos4, 0.0f, &anchorRef) || !anchorRef.Valid() || !DoesEntityExist(anchorRef)) {
+            return false;
+        }
+        MakeVirtualAnchorStealth(anchorRef, invincible);
+        outAnchor = anchorRef;
+        return true;
+    }
+
+    static uintptr_t FindNearestActiveCFire(const Vec3& center, float maxRadius, float& outBestD2) {
+        outBestD2 = maxRadius * maxRadius + 1.0f;
+        uint64_t cap = 0;
+        uintptr_t arrPtr = 0, maskPtr = 0;
+        if (!SafeReadT(g_gameBase + RVA_CFIRE_CAP, cap) ||
+            !SafeReadT(g_gameBase + RVA_CFIRE_ARRAY, arrPtr) ||
+            !SafeReadT(g_gameBase + RVA_CFIRE_BITMASK, maskPtr) ||
+            cap == 0 || cap > 2048 || arrPtr <= 0x10000 || maskPtr <= 0x10000) {
+            return 0;
+        }
+        const float maxR2 = maxRadius * maxRadius;
+        uintptr_t bestFire = 0;
+        const uint32_t words = static_cast<uint32_t>((cap + 31ULL) >> 5);
+        for (uint32_t w = 0; w < words; ++w) {
+            uint32_t bits = 0;
+            if (!SafeReadT(maskPtr + static_cast<uintptr_t>(w) * 4, bits) || bits == 0) continue;
+            for (uint32_t b = 0; b < 32; ++b) {
+                if ((bits & (1u << b)) == 0) continue;
+                uint32_t idx = (w << 5) | b;
+                if (idx >= cap) break;
+                uintptr_t firePtr = arrPtr + static_cast<uintptr_t>(idx) * 0x250;
+                uint8_t fl = 0;
+                if (!SafeReadT(firePtr + 0x124, fl) || (fl & 1) == 0) continue;
+                float fp[4] = {};
+                if (!SafeRead(firePtr + 0x20, fp, 16)) continue;
+                float d2 = DistSq3(Vec3{ fp[0], fp[1], fp[2] }, center);
+                if (d2 <= maxR2 && d2 < outBestD2) {
+                    outBestD2 = d2;
+                    bestFire = firePtr;
+                }
+            }
+        }
+        return bestFire;
+    }
+
+    static void DispatchPolice(ULONGLONG now) {
+        if (!g_buildVerified || !vh::spawnPed || !g_fnResolve || !g_fnReportInit ||
+            !g_fnCrimeDescHash || !g_fnReportSetup || !g_fnConvertPos || !g_fnThreshold ||
+            !g_fnReportFin || !g_fnReportCrime) {
+            Log("callVCPD [911:police]: crime report pointers or spawnPed unavailable");
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        EntityRef player = GetPlayerPed();
+        if (!player.Valid() || !IsAlivePed(player)) {
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        EntityRef playerCopy = player;
+        uintptr_t playerObj = g_fnResolve(&playerCopy);
+        if (!playerObj) {
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        uintptr_t playerVt = 0;
+        uint32_t playerHandle = 0;
+        uint32_t playerRoom = 0;
+        SafeReadT(playerObj, playerVt);
+        SafeReadT(playerObj + 0x9C, playerHandle);
+        SafeReadT(playerObj + 0xA0, playerRoom);
+
+        alignas(16) float playerLocal4[4] = {};
+        if (!SafeRead(playerObj + 0x70, playerLocal4, 16)) {
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        alignas(16) float playerWorld4[4] = {};
+        g_fnConvertPos(playerLocal4, playerWorld4);
+        playerWorld4[3] = 0.0f;
+
+        Vec3 rawPos{ playerWorld4[0], playerWorld4[1], playerWorld4[2] };
+        Vec3 roadPos = rawPos;
+        float roadHd = 0.0f;
+        if (!NativeGetClosestVehicleNodeWithHeading(rawPos, roadPos, roadHd, 1)) {
+            roadPos = rawPos;
+        }
+
+        uint64_t modelKey = PickLoadedCivilianModelKey(player, playerVt);
+        if (modelKey == 0ULL) {
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        float anchorZ = playerWorld4[2] + g_cfg.anchor_z_offset;
+        if (playerWorld4[2] >= 1.5f && anchorZ < 0.5f) {
+            anchorZ = 0.5f;
+        } else if (playerWorld4[2] < 1.5f && anchorZ < playerWorld4[2] - 2.0f) {
+            anchorZ = playerWorld4[2] - 2.0f;
+        }
+        alignas(16) float spawnPos4[4] = { playerWorld4[0], playerWorld4[1], anchorZ, 0.0f };
+
+        EntityRef anchorRef{};
+        if (!vh::spawnPed(modelKey, spawnPos4, 0.0f, &anchorRef) || !anchorRef.Valid() || !DoesEntityExist(anchorRef)) {
+            Log("callVCPD [911:police]: spawnPed virtual anchor failed");
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        MakeVirtualAnchorStealth(anchorRef, true);
+
+        EntityRef aCopy = anchorRef;
+        uintptr_t anchorObj = g_fnResolve(&aCopy);
+        uint32_t anchorHandle = 0;
+        void* c4a = nullptr;
+        if (!anchorObj || !SafeReadT(anchorObj + 0x9C, anchorHandle) || anchorHandle == 0 ||
+            !(c4a = EnsureNpcLawComponents(anchorObj, anchorHandle))) {
+            Log("callVCPD [911:police]: failed to attach C4A/C40 to virtual anchor");
+            DestroyVirtualAnchor(anchorRef);
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        CopyAnchorJurisdictionFromPlayer(anchorHandle, playerHandle);
+
+        EnableEmergencyScannerAudio(now, 6000ULL, "pre_911_police");
+
+        uint32_t crimeHash = 0;
+        int delta = 0;
+        const int lvl = g_cfg.police_dispatch_level;
+        SubmitUnknownSuspectCrimeAtPos(anchorObj, c4a, lvl, playerWorld4, playerRoom, crimeHash, delta);
+
+        vh::scriptWait(250);
+        if (g_stopRequested.load(std::memory_order_acquire) || !DoesEntityExist(anchorRef)) {
+            DestroyVirtualAnchor(anchorRef);
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        MakeVirtualAnchorStealth(anchorRef, true);
+
+        bool anchorInc = NativeIsLawIncidentActive(anchorRef);
+        bool usedFallback = false;
+        if (!anchorInc && g_fnRaiseWanted) {
+            usedFallback = true;
+            g_fnRaiseWanted(reinterpret_cast<void*>(anchorObj), lvl, 0, 0, 0);
+            vh::scriptWait(250);
+            if (!DoesEntityExist(anchorRef)) {
+                g_police.noEmergUntilMs = now + 2500ULL;
+                return;
+            }
+            MakeVirtualAnchorStealth(anchorRef, true);
+            anchorInc = NativeIsLawIncidentActive(anchorRef);
+        }
+
+        int32_t incId = -1;
+        if (g_fnGetIncident && anchorHandle != 0) {
+            void* inc = g_fnGetIncident(anchorHandle, 0, 0);
+            if (reinterpret_cast<uintptr_t>(inc) > 0x10000) {
+                SafeReadT(reinterpret_cast<uintptr_t>(inc) + 0x2C2C, incId);
+            }
+        }
+
+        if (incId < 0 && !anchorInc) {
+            Log("callVCPD [911:police]: virtual-anchor failed to create incident (fb=%d)", usedFallback ? 1 : 0);
+            NativeEndLawResponseForPed(anchorRef);
+            NativeClearCrimeRecordForPed(anchorRef);
+            if (g_fnClearWanted && anchorObj > 0x10000) g_fnClearWanted(reinterpret_cast<void*>(anchorObj));
+            DestroyVirtualAnchor(anchorRef);
+            g_police.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        if (incId >= 0) {
+            NativeSetIncidentDispatchEnabled(incId, true);
+            AccelerateIncidentResponse(incId, "police");
+        }
+
+        g_police.active            = true;
+        g_police.anchorRef         = anchorRef;
+        g_police.anchorHandle      = anchorHandle;
+        g_police.incidentId        = incId;
+        g_police.targetPos         = roadPos;
+        g_police.dispatchedMs      = now;
+        g_police.lastPollMs        = now;
+        g_police.lastDiagMs        = now;
+        g_police.noEmergUntilMs    = 0;
+        g_police.sawIncidentActive = (anchorInc || incId >= 0);
+
+        Log("callVCPD [911:police]: virtual-anchor dispatch created lvl=%d incId=%d handle=0x%08X fb=%d crime=0x%08X delta=%d pos=(%.1f,%.1f,%.1f) anchorZ=%.1f",
+            lvl, incId, anchorHandle, usedFallback ? 1 : 0, crimeHash, delta,
+            roadPos.x, roadPos.y, roadPos.z, anchorZ);
+        if (incId >= 0) {
+            LogIncidentDiag("police", incId, 0, &g_police.targetPos);
+        }
+    }
+
+    static void CancelPolice() {
+        if (!g_police.active && !g_police.anchorRef.Valid() && g_police.incidentId < 0) return;
+        const int32_t oldInc = g_police.incidentId;
+        if (g_police.anchorRef.Valid() && DoesEntityExist(g_police.anchorRef)) {
+            EntityRef copy = g_police.anchorRef;
+            uintptr_t obj = g_fnResolve ? g_fnResolve(&copy) : 0;
+            NativeEndLawResponseForPed(g_police.anchorRef);
+            NativeClearCrimeRecordForPed(g_police.anchorRef);
+            if (g_fnClearWanted && obj > 0x10000) {
+                g_fnClearWanted(reinterpret_cast<void*>(obj));
+            }
+        }
+        if (g_police.incidentId >= 0) {
+            NativeDeleteIncident(g_police.incidentId);
+            g_police.incidentId = -1;
+        }
+        DestroyVirtualAnchor(g_police.anchorRef);
+        g_police.anchorHandle      = 0;
+        g_police.active            = false;
+        g_police.sawIncidentActive = false;
+        Log("callVCPD [911:police]: cancelled virtual-anchor dispatch incId=%d", oldInc);
+    }
+
+    static void MaintainPolice(ULONGLONG now) {
+        if (!g_police.active) return;
+
+        if (g_police.anchorRef.Valid() && DoesEntityExist(g_police.anchorRef)) {
+            MakeVirtualAnchorStealth(g_police.anchorRef, true);
+        }
+
+        const ULONGLONG elapsed = now - g_police.dispatchedMs;
+        if ((now - g_police.lastPollMs) < 500ULL) return;
+        g_police.lastPollMs = now;
+
+        if (g_police.incidentId < 0 && g_fnGetIncident && g_police.anchorHandle != 0) {
+            void* inc = g_fnGetIncident(g_police.anchorHandle, 0, 0);
+            if (reinterpret_cast<uintptr_t>(inc) > 0x10000) {
+                int32_t resolved = -1;
+                SafeReadT(reinterpret_cast<uintptr_t>(inc) + 0x2C2C, resolved);
+                if (resolved >= 0) {
+                    g_police.incidentId = resolved;
+                    NativeSetIncidentDispatchEnabled(resolved, true);
+                    AccelerateIncidentResponse(resolved, "police");
+                }
+            }
+        }
+
+        uint16_t numUnits = 0;
+        if (g_police.incidentId >= 0 && g_fnFindIncById) {
+            void* inc = g_fnFindIncById(g_police.incidentId);
+            if (reinterpret_cast<uintptr_t>(inc) > 0x10000) {
+                SafeReadT(reinterpret_cast<uintptr_t>(inc) + 0x20, numUnits);
+            }
+        }
+        if (g_police.incidentId >= 0 && (elapsed <= 15000ULL || numUnits == 0)) {
+            AccelerateIncidentResponse(g_police.incidentId, "police");
+        }
+
+        bool incActive = (g_police.anchorRef.Valid() && DoesEntityExist(g_police.anchorRef) &&
+                          NativeIsLawIncidentActive(g_police.anchorRef)) ||
+                         (g_police.incidentId >= 0 && NativeIsIncidentValid(g_police.incidentId, 0));
+        if (incActive) {
+            g_police.sawIncidentActive = true;
+        }
+
+        bool expired = (g_police.sawIncidentActive && !incActive && elapsed > 4000ULL) ||
+                       (!g_police.sawIncidentActive && elapsed > 20000ULL) ||
+                       (elapsed > 180000ULL);
+        if (expired) {
+            Log("callVCPD [911:police]: incident ended naturally (incId=%d elapsed=%llums sawInc=%d active=%d)",
+                g_police.incidentId, static_cast<unsigned long long>(elapsed),
+                g_police.sawIncidentActive ? 1 : 0, incActive ? 1 : 0);
+            CancelPolice();
+            return;
+        }
+
+        if ((now - g_police.lastDiagMs) >= 5000ULL && g_police.incidentId >= 0) {
+            g_police.lastDiagMs = now;
+            LogIncidentDiag("police", g_police.incidentId, elapsed, &g_police.targetPos);
+        }
+    }
+
+    struct EntityCand {
+        EntityRef ref{};
+        int       priority = 0;
+        float     distSq   = 0.0f;
+        uint32_t  handle   = 0;
+        bool      isDead   = false;
+    };
+
+    static void SortCandidates(EntityCand* arr, int count) {
+        for (int i = 0; i < count; ++i) {
+            for (int j = i + 1; j < count; ++j) {
+                if (arr[j].priority < arr[i].priority ||
+                    (arr[j].priority == arr[i].priority && arr[j].distSq < arr[i].distSq)) {
+                    EntityCand tmp = arr[i];
+                    arr[i] = arr[j];
+                    arr[j] = tmp;
+                }
+            }
+        }
+    }
+
+    static bool ReadPathNodeInfo(uintptr_t pathFind, uint32_t nodeId, Vec3& outPos,
+                                 uint16_t& outMyRegion, int16_t& outFirstLink, uint8_t& outNumLinks) {
+        if (nodeId == 0 || nodeId == 0xFFFFFFFFu) return false;
+        const uint32_t regionId = nodeId & 0xFFFFu;
+        const uint32_t nodeIdx  = nodeId >> 16;
+        if (regionId == 0xFFFFu || regionId > 0x12BFu) return false;
+
+        uintptr_t region = 0;
+        if (!SafeReadT(pathFind + 0xC30ULL + static_cast<uintptr_t>(regionId) * 8ULL, region) ||
+            region <= 0x10000ULL) {
+            return false;
+        }
+        uint16_t nodeCount = 0;
+        if (!SafeReadT(region + 0x08ULL, nodeCount) || nodeCount == 0 || nodeIdx >= nodeCount) {
+            return false;
+        }
+        uintptr_t nodesBase = 0;
+        if (!SafeReadT(region + 0x00ULL, nodesBase) || nodesBase <= 0x10000ULL) {
+            return false;
+        }
+        const uintptr_t nodeAddr = nodesBase + static_cast<uintptr_t>(nodeIdx) * 0x34ULL;
+        float xyz[3] = {};
+        if (!SafeRead(nodeAddr + 0x00ULL, xyz, sizeof(xyz))) return false;
+        if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) return false;
+
+        uint16_t myRegion = 0;
+        int16_t firstLink = -1;
+        uint8_t numLinks  = 0;
+        if (!SafeReadT(nodeAddr + 0x14ULL, myRegion) ||
+            !SafeReadT(nodeAddr + 0x26ULL, firstLink) ||
+            !SafeReadT(nodeAddr + 0x2CULL, numLinks)) {
+            return false;
+        }
+        outPos       = Vec3{xyz[0], xyz[1], xyz[2]};
+        outMyRegion  = myRegion;
+        outFirstLink = firstLink;
+        outNumLinks  = numLinks;
+        return true;
+    }
+
+    static bool PickFireSpawnNodeByNavDist(const Vec3& callPos, const Vec3& parkPos,
+                                           Vec3& outPos, float& outHeading, float& outNavDist) {
+        static constexpr float kPi = 3.14159265f;
+        static constexpr int   kMaxNodes = 256;
+        static constexpr float kMaxSearchDist = 260.0f;
+
+        uintptr_t pathFind = 0;
+        if (!SafeReadT(g_gameBase + RVA_PATHFIND_PTR, pathFind) || pathFind <= 0x10000ULL) {
+            return false;
+        }
+
+        uint32_t destNodeId = 0;
+        Vec3 destPos{};
+        uint32_t fallbackDestId = 0;
+        Vec3 fallbackDestPos{};
+        for (int nth = 1; nth <= 6; ++nth) {
+            uint32_t nid = NativeGetNthClosestVehicleNodeIdWithHeading(parkPos, nth, 1);
+            if (nid == 0 || nid == 0xFFFFFFFFu) continue;
+            Vec3 nPos{};
+            uint16_t reg = 0;
+            int16_t first = -1;
+            uint8_t num = 0;
+            if (!ReadPathNodeInfo(pathFind, nid, nPos, reg, first, num)) continue;
+            if (fallbackDestId == 0) {
+                fallbackDestId  = nid;
+                fallbackDestPos = nPos;
+            }
+            if (std::fabs(nPos.z - callPos.z) <= 5.0f && Dist3(nPos, parkPos) <= 45.0f) {
+                destNodeId = nid;
+                destPos    = nPos;
+                break;
+            }
+        }
+        if (destNodeId == 0) {
+            if (fallbackDestId == 0) return false;
+            destNodeId = fallbackDestId;
+            destPos    = fallbackDestPos;
+        }
+
+        struct NodeRec {
+            uint32_t id;
+            uint32_t nextId;
+            Vec3     pos;
+            float    dist;
+            bool     settled;
+        };
+
+        auto runSearch = [&](bool requireBackwardLanes) -> bool {
+            NodeRec nodes[kMaxNodes]{};
+            int count = 1;
+            nodes[0] = { destNodeId, destNodeId, destPos, 0.0f, false };
+
+            while (true) {
+                int bestIdx = -1;
+                float bestD = kMaxSearchDist + 1.0f;
+                for (int i = 0; i < count; ++i) {
+                    if (!nodes[i].settled && nodes[i].dist < bestD) {
+                        bestD = nodes[i].dist;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 0 || bestD > kMaxSearchDist) break;
+                nodes[bestIdx].settled = true;
+
+                Vec3 curPos{};
+                uint16_t myRegion = 0;
+                int16_t firstLink = -1;
+                uint8_t numLinks = 0;
+                if (!ReadPathNodeInfo(pathFind, nodes[bestIdx].id, curPos, myRegion, firstLink, numLinks)) {
+                    continue;
+                }
+                if (firstLink < 0 || numLinks == 0 || numLinks > 32 || myRegion > 0x12BFu) {
+                    continue;
+                }
+                uintptr_t myRegionPtr = 0;
+                if (!SafeReadT(pathFind + 0xC30ULL + static_cast<uintptr_t>(myRegion) * 8ULL, myRegionPtr) ||
+                    myRegionPtr <= 0x10000ULL) {
+                    continue;
+                }
+                uintptr_t linksBase = 0;
+                if (!SafeReadT(myRegionPtr + 0x10ULL, linksBase) || linksBase <= 0x10000ULL) {
+                    continue;
+                }
+
+                for (uint8_t k = 0; k < numLinks; ++k) {
+                    const uintptr_t linkAddr = linksBase + static_cast<uintptr_t>(firstLink + k) * 0x20ULL;
+                    uint32_t nbId = 0;
+                    uint8_t lanesFwd = 0, lanesBwd = 0;
+                    if (!SafeReadT(linkAddr + 0x04ULL, nbId) ||
+                        !SafeReadT(linkAddr + 0x1AULL, lanesFwd) ||
+                        !SafeReadT(linkAddr + 0x1BULL, lanesBwd)) {
+                        continue;
+                    }
+                    if (requireBackwardLanes) {
+                        if (lanesBwd == 0) continue;
+                    } else {
+                        if (lanesFwd == 0 && lanesBwd == 0) continue;
+                    }
+
+                    Vec3 nbPos{};
+                    uint16_t nbReg = 0;
+                    int16_t nbFirst = -1;
+                    uint8_t nbNum = 0;
+                    if (!ReadPathNodeInfo(pathFind, nbId, nbPos, nbReg, nbFirst, nbNum)) continue;
+
+                    const float edgeLen = Dist3(nodes[bestIdx].pos, nbPos);
+                    if (edgeLen <= 0.1f || edgeLen >= 250.0f) continue;
+
+                    const float nd = nodes[bestIdx].dist + edgeLen;
+                    if (nd > kMaxSearchDist) continue;
+
+                    int existing = -1;
+                    for (int i = 0; i < count; ++i) {
+                        if (nodes[i].id == nbId) {
+                            existing = i;
+                            break;
+                        }
+                    }
+                    if (existing >= 0) {
+                        if (!nodes[existing].settled && nd < nodes[existing].dist) {
+                            nodes[existing].dist   = nd;
+                            nodes[existing].nextId = nodes[bestIdx].id;
+                        }
+                    } else if (count < kMaxNodes) {
+                        nodes[count++] = { nbId, nodes[bestIdx].id, nbPos, nd, false };
+                    }
+                }
+            }
+
+            const float targetNav = 170.0f + static_cast<float>((GetTickCount64() >> 4) % 41ULL);
+            auto pickBand = [&](float minNav, float maxNav) -> int {
+                int best = -1;
+                float bestScore = 1e9f;
+                for (int i = 1; i < count; ++i) {
+                    if (!nodes[i].settled) continue;
+                    if (nodes[i].dist < minNav || nodes[i].dist > maxNav) continue;
+                    const float dx = nodes[i].pos.x - callPos.x;
+                    const float dy = nodes[i].pos.y - callPos.y;
+                    if ((dx * dx + dy * dy) < (75.0f * 75.0f)) continue;
+                    if (!NativeGetVehicleNodeIsGpsAllowed(nodes[i].id)) continue;
+                    if (NativeGetVehicleNodeIsSwitchedOff(nodes[i].id)) continue;
+
+                    const float score = std::fabs(nodes[i].dist - targetNav) +
+                                        (std::fabs(nodes[i].pos.z - callPos.z) > 15.0f ? 40.0f : 0.0f);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = i;
+                    }
+                }
+                return best;
+            };
+
+            int winIdx = pickBand(150.0f, 230.0f);
+            if (winIdx < 0) winIdx = pickBand(120.0f, 260.0f);
+            if (winIdx < 0) return false;
+
+            const NodeRec& win = nodes[winIdx];
+            Vec3 nextPos = destPos;
+            for (int i = 0; i < count; ++i) {
+                if (nodes[i].id == win.nextId) {
+                    nextPos = nodes[i].pos;
+                    break;
+                }
+            }
+
+            float fbHeading = std::atan2(-(nextPos.x - win.pos.x), nextPos.y - win.pos.y) * (180.0f / kPi);
+            if (fbHeading < 0.0f) fbHeading += 360.0f;
+
+            Vec3 spPos{};
+            float spHd = 0.0f;
+            if (NativeGetSpawnCoordsForVehicleNode(win.id, nextPos, spPos, spHd) &&
+                Dist3(spPos, win.pos) <= 35.0f) {
+                outPos = spPos;
+                outHeading = std::fmod(spHd, 360.0f);
+                if (outHeading < 0.0f) outHeading += 360.0f;
+            } else {
+                outPos = win.pos;
+                outHeading = fbHeading;
+            }
+
+            const float hRad = outHeading * (kPi / 180.0f);
+            const float fx = -std::sin(hRad);
+            const float fy =  std::cos(hRad);
+            if ((fx * (nextPos.x - win.pos.x) + fy * (nextPos.y - win.pos.y)) < 0.0f) {
+                outHeading = std::fmod(outHeading + 180.0f, 360.0f);
+                if (outHeading < 0.0f) outHeading += 360.0f;
+            }
+            outNavDist = win.dist;
+            return true;
+        };
+
+        if (runSearch(true)) return true;
+        return runSearch(false);
+    }
+
+    static bool PickFireSpawnNode(const Vec3& origin, Vec3& outPos, float& outHeading) {
+        static constexpr float kPi = 3.14159265f;
+        static constexpr float kRadii[5] = { 190.0f, 170.0f, 210.0f, 160.0f, 220.0f };
+        const int angleOffset = static_cast<int>(GetTickCount64() & 15ULL);
+
+        auto searchPass = [&](float minDist, float maxDist) -> bool {
+            bool found = false;
+            float bestScore = 1e9f;
+            for (int rIdx = 0; rIdx < 5; ++rIdx) {
+                const float r = kRadii[rIdx];
+                for (int k = 0; k < 16; ++k) {
+                    const float angle = (static_cast<float>((k + angleOffset) & 15) / 16.0f) * (2.0f * kPi);
+                    Vec3 sample{
+                        origin.x + std::cos(angle) * r,
+                        origin.y + std::sin(angle) * r,
+                        origin.z
+                    };
+                    Vec3 nodePos{};
+                    float nodeHd = 0.0f;
+                    if (!NativeGetClosestVehicleNodeWithHeading(sample, nodePos, nodeHd, 1)) continue;
+                    if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) || !std::isfinite(nodePos.z)) continue;
+                    if (std::fabs(nodePos.z - origin.z) > 12.0f) continue;
+                    const float dx = nodePos.x - origin.x;
+                    const float dy = nodePos.y - origin.y;
+                    const float d = std::sqrt(dx * dx + dy * dy);
+                    if (d < minDist || d > maxDist) continue;
+                    const float score = std::fabs(d - 190.0f);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        outPos = nodePos;
+                        const float hRad = nodeHd * (kPi / 180.0f);
+                        const float fx = -std::sin(hRad);
+                        const float fy =  std::cos(hRad);
+                        const float toOx = origin.x - nodePos.x;
+                        const float toOy = origin.y - nodePos.y;
+                        if ((fx * toOx + fy * toOy) < 0.0f) {
+                            nodeHd = std::fmod(nodeHd + 180.0f, 360.0f);
+                            if (nodeHd < 0.0f) nodeHd += 360.0f;
+                        }
+                        outHeading = nodeHd;
+                        found = true;
+                    }
+                }
+                if (found) return true;
+            }
+            return found;
+        };
+
+        if (searchPass(150.0f, 230.0f)) return true;
+        return searchPass(120.0f, 260.0f);
+    }
+
+    static bool FindSceneFireTarget(const Vec3& center, float radius, Vec3& outPos, EntityRef& outEnt) {
+        outPos = Vec3{};
+        outEnt = {0, 0};
+        const float maxR2 = radius * radius;
+        float bestD2 = maxR2 + 1.0f;
+
+        if (g_fnVehSpatialQuery && g_fnVehResolveEntry && g_fnBuildVehRef) {
+            void* spatialMgr = nullptr;
+            if (SafeReadT(g_gameBase + RVA_VEH_SPATIAL_MGR, spatialMgr) &&
+                reinterpret_cast<uintptr_t>(spatialMgr) > 0x10000) {
+                alignas(16) float pos4[4] = { center.x, center.y, center.z, 0.0f };
+                static VehSpatialEntry s_entries[128];
+                int n = g_fnVehSpatialQuery(spatialMgr, pos4, radius, s_entries, 128, false);
+                if (n > 128) n = 128;
+                for (int i = 0; i < n; ++i) {
+                    if (s_entries[i].nodePtr <= 0x10000) continue;
+                    uintptr_t key = 0;
+                    if (!SafeReadT(s_entries[i].nodePtr - 0x6F4, key) || key == 0) continue;
+                    void* vehObj = g_fnVehResolveEntry(key);
+                    uintptr_t vehAddr = reinterpret_cast<uintptr_t>(vehObj);
+                    if (vehAddr <= 0x10000) continue;
+                    uint8_t etype = 0;
+                    if (!SafeReadT(vehAddr + 0x30, etype) || etype != 2) continue;
+                    EntityRef vRef{};
+                    g_fnBuildVehRef(vehObj, &vRef, 2);
+                    if (!vRef.Valid() || !DoesEntityExist(vRef) || vRef == g_fire.truckRef) continue;
+                    if (!NativeIsEntityOnFire(vRef)) continue;
+                    if (s_entries[i].distSq < bestD2) {
+                        bestD2 = s_entries[i].distSq;
+                        outEnt = vRef;
+                        outPos = NativeGetEntityCoords(vRef);
+                    }
+                }
+            }
+        }
+
+        PoolMeta pp{};
+        if (g_fnBuildRef && ReadPoolMeta(RVA_PED_POOL, pp)) {
+            const EntityRef player = GetPlayerPed();
+            const uint32_t limit = pp.count < 1024u ? pp.count : 1024u;
+            for (uint32_t i = 0; i < limit; ++i) {
+                if (pp.flags > 0x10000ULL && pp.mask != 0) {
+                    uint32_t fl = 0;
+                    if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+                    if ((fl & pp.mask) != pp.mask) continue;
+                }
+                uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
+                EntityRef pRef{};
+                g_fnBuildRef(reinterpret_cast<void*>(pedObj), &pRef, 2);
+                if (!pRef.Valid() || !DoesEntityExist(pRef)) continue;
+                if (pRef == player || IsOurVirtualAnchor(pRef) || IsOurFireCrew(pRef)) continue;
+                if (!NativeIsEntityOnFire(pRef)) continue;
+                Vec3 pPos = NativeGetEntityCoords(pRef);
+                float d2 = DistSq3(pPos, center);
+                if (d2 <= maxR2 && d2 < bestD2) {
+                    bestD2 = d2;
+                    outEnt = pRef;
+                    outPos = pPos;
+                }
+            }
+        }
+
+        if (outEnt.Valid()) return true;
+
+        float cfD2 = 0.0f;
+        uintptr_t firePtr = FindNearestActiveCFire(center, radius, cfD2);
+        if (firePtr != 0) {
+            float fp[4] = {};
+            if (SafeRead(firePtr + 0x20, fp, 16)) {
+                outPos = Vec3{ fp[0], fp[1], fp[2] };
+                outEnt = {0, 0};
+                return true;
+            }
+        }
+
+        if (NativeGetNumberOfFiresInRange(center, radius) > 0) {
+            Vec3 closest{};
+            if (NativeGetClosestFirePos(center, closest) && Dist3(closest, center) <= (radius + 5.0f)) {
+                outPos = closest;
+                outEnt = {0, 0};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void ReleaseAndDepartFireUnit(const char* reason, bool immediateWander) {
+        if (g_fire.truckRef.Valid() && DoesEntityExist(g_fire.truckRef)) {
+            NativeSetVehicleSiren(g_fire.truckRef, false, false);
+            if (immediateWander && g_fire.crewCount > 0 &&
+                IsAlivePed(g_fire.crew[0]) && IsAliveVehicle(g_fire.truckRef) &&
+                NativeIsPedInAnyVehicle(g_fire.crew[0], false) &&
+                NativeGetVehiclePedIsIn(g_fire.crew[0], false) == g_fire.truckRef) {
+                NativeTaskVehicleDriveWander(g_fire.crew[0], g_fire.truckRef, 15.0f, DRIVING_STYLE_NORMAL);
+            }
+        }
+        for (int i = 0; i < g_fire.crewCount && i < MAX_FIRE_CREW; ++i) {
+            if (g_fire.crew[i].Valid() && DoesEntityExist(g_fire.crew[i])) {
+                NativeSetBlockingNonTempEvents(g_fire.crew[i], false);
+                NativeSetEntityAsNoLongerNeeded(g_fire.crew[i]);
+            }
+        }
+        if (g_fire.truckRef.Valid() && DoesEntityExist(g_fire.truckRef)) {
+            NativeSetEntityLoadCollisionFlag(g_fire.truckRef, false);
+            NativeSetEntityAsNoLongerNeeded(g_fire.truckRef);
+        }
+        g_fire = {};
+        Log("callVCPD [911:fire]: unit released (%s)", reason ? reason : "?");
+    }
+
+    static void DispatchFire(ULONGLONG now) {
+        if (!vh::spawnVehicle || !vh::spawnPed || !g_buildVerified) {
+            Log("callVCPD [911:fire]: spawnVehicle/spawnPed unavailable");
+            g_fire.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        EntityRef player = GetPlayerPed();
+        if (!player.Valid() || !IsAlivePed(player)) {
+            g_fire.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        const Vec3 callPos = NativeGetEntityCoords(player);
+        Vec3 parkPos = callPos;
+        Vec3 nearRoad{};
+        float nearHd = 0.0f;
+        if (NativeGetClosestVehicleNodeWithHeading(callPos, nearRoad, nearHd, 1) &&
+            Dist3(nearRoad, callPos) <= 35.0f &&
+            std::fabs(nearRoad.z - callPos.z) <= 5.0f) {
+            parkPos = nearRoad;
+        }
+
+        Vec3 spawnPos{};
+        float spawnHeading = 0.0f;
+        float spawnNavDist = -1.0f;
+        if (!PickFireSpawnNodeByNavDist(callPos, parkPos, spawnPos, spawnHeading, spawnNavDist)) {
+            if (!PickFireSpawnNode(callPos, spawnPos, spawnHeading)) {
+                Log("callVCPD [911:fire]: no valid road spawn node within 150-230m");
+                g_fire.noEmergUntilMs = now + 2500ULL;
+                return;
+            }
+        }
+
+        alignas(16) float truckPos4[4] = { spawnPos.x, spawnPos.y, spawnPos.z + 0.5f, 0.0f };
+        EntityRef truckRef{};
+        if (!vh::spawnVehicle(MODEL_FIRE_ENGINE, truckPos4, spawnHeading, &truckRef) ||
+            !truckRef.Valid() || !DoesEntityExist(truckRef)) {
+            Log("callVCPD [911:fire]: spawnVehicle failed for fire engine at (%.1f,%.1f,%.1f)",
+                spawnPos.x, spawnPos.y, spawnPos.z);
+            g_fire.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        NativeApplyVehiclePresetByHash(truckRef, MODEL_FIRE_ENGINE_PRESET);
+        vh::scriptWait(50);
+        if (g_stopRequested.load(std::memory_order_acquire) || !DoesEntityExist(truckRef)) {
+            if (DoesEntityExist(truckRef)) NativeSetEntityAsNoLongerNeeded(truckRef);
+            return;
+        }
+
+        NativeSetEntityLoadCollisionFlag(truckRef, true);
+        NativeSetEntityShouldFreezeWaitingOnCollision(truckRef, false);
+        NativeSetVehicleOnGroundProperly(truckRef);
+        NativeSetEntityVisible(truckRef, true);
+        NativeSetEntityAlpha(truckRef, 255);
+        NativeSetEntityAsMissionEntity(truckRef, true, true);
+        NativeSetVehicleEngineOn(truckRef, true, true, false);
+        NativeSetVehicleSiren(truckRef, true);
+
+        int maxPass = NativeGetVehicleMaxPassengers(truckRef);
+        int targetCrew = maxPass + 1;
+        if (targetCrew < MAX_FIRE_CREW) targetCrew = MAX_FIRE_CREW;
+        if (targetCrew > MAX_FIRE_CREW) targetCrew = MAX_FIRE_CREW;
+
+        uint64_t fallbackPedModel = 0ULL;
+        if (g_fnResolve) {
+            EntityRef playerCopy = player;
+            uintptr_t playerObj = g_fnResolve(&playerCopy);
+            uintptr_t playerVt = 0;
+            if (playerObj > 0x10000) SafeReadT(playerObj, playerVt);
+            fallbackPedModel = PickLoadedCivilianModelKey(player, playerVt);
+        }
+
+        EntityRef spawnedCrew[MAX_FIRE_CREW]{};
+        int crewCount = 0;
+        for (int i = 0; i < targetCrew; ++i) {
+            const float offX = static_cast<float>(i - 1) * 1.4f;
+            alignas(16) float pPos4[4] = { spawnPos.x + offX, spawnPos.y + 2.0f, spawnPos.z + 0.4f, 0.0f };
+            EntityRef pRef{};
+            uint64_t primaryModel = MODEL_FIRE_CREW[i & 1];
+            bool ok = (vh::spawnPed(primaryModel, pPos4, spawnHeading, &pRef) != 0) &&
+                      pRef.Valid() && DoesEntityExist(pRef);
+            if (!ok && fallbackPedModel != 0ULL) {
+                pRef = {0, 0};
+                ok = (vh::spawnPed(fallbackPedModel, pPos4, spawnHeading, &pRef) != 0) &&
+                     pRef.Valid() && DoesEntityExist(pRef);
+            }
+            if (!ok) continue;
+            NativeSetEntityVisible(pRef, true);
+            NativeSetEntityAlpha(pRef, 255);
+            NativeSetEntityAsMissionEntity(pRef, true, true);
+            NativeSetBlockingNonTempEvents(pRef, true);
+            NativeSetPedIntoVehicle(pRef, truckRef, i - 1);
+            spawnedCrew[crewCount++] = pRef;
+        }
+
+        if (crewCount == 0 || !spawnedCrew[0].Valid()) {
+            NativeSetEntityAsNoLongerNeeded(truckRef);
+            Log("callVCPD [911:fire]: failed to spawn fire crew");
+            g_fire.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+
+        vh::scriptWait(100);
+        if (g_stopRequested.load(std::memory_order_acquire) || !DoesEntityExist(truckRef)) {
+            for (int i = 0; i < crewCount; ++i) {
+                if (spawnedCrew[i].Valid() && DoesEntityExist(spawnedCrew[i])) {
+                    NativeSetEntityAsNoLongerNeeded(spawnedCrew[i]);
+                }
+            }
+            if (DoesEntityExist(truckRef)) NativeSetEntityAsNoLongerNeeded(truckRef);
+            return;
+        }
+
+        for (int i = 0; i < crewCount; ++i) {
+            if (spawnedCrew[i].Valid() && DoesEntityExist(spawnedCrew[i]) &&
+                !NativeIsPedInAnyVehicle(spawnedCrew[i], false)) {
+                NativeSetPedIntoVehicle(spawnedCrew[i], truckRef, i - 1);
+            }
+        }
+
+        NativeSetVehicleSiren(truckRef, true, true);
+        NativeTaskVehicleDriveToCoord(spawnedCrew[0], truckRef, parkPos,
+                                      28.0f, DRIVING_STYLE_EMERGENCY, 10.0f);
+        NativeSetVehicleForwardSpeed(truckRef, 5.0f);
+
+        const ULONGLONG curNow = GetTickCount64();
+        EnableEmergencyScannerAudio(curNow, 6000ULL, "pre_911_fire");
+
+        g_fire = {};
+        g_fire.active         = true;
+        g_fire.phase          = FIRE_EN_ROUTE;
+        g_fire.truckRef       = truckRef;
+        g_fire.crewCount      = crewCount;
+        for (int i = 0; i < crewCount; ++i) g_fire.crew[i] = spawnedCrew[i];
+        g_fire.callPos        = callPos;
+        g_fire.parkPos        = parkPos;
+        g_fire.dispatchedMs   = curNow;
+        g_fire.phaseStartMs   = curNow;
+        g_fire.lastPollMs     = curNow;
+        g_fire.lastDriveCmdMs = curNow;
+        g_fire.lastImproveMs  = curNow;
+        g_fire.bestDist       = Dist3(spawnPos, parkPos);
+        g_fire.lastDiagMs     = curNow;
+
+        Log("callVCPD [911:fire]: dispatched 4-seat fire engine (crew=%d navDist=%.1fm straightDist=%.1fm callPos=(%.1f,%.1f,%.1f) parkPos=(%.1f,%.1f,%.1f))",
+            crewCount, spawnNavDist, Dist3(spawnPos, callPos),
+            callPos.x, callPos.y, callPos.z,
+            parkPos.x, parkPos.y, parkPos.z);
+    }
+
+    static void CancelFire() {
+        if (!g_fire.active) return;
+        bool driverInTruck = (g_fire.crewCount > 0 && IsAlivePed(g_fire.crew[0]) &&
+                              IsAliveVehicle(g_fire.truckRef) &&
+                              NativeIsPedInAnyVehicle(g_fire.crew[0], false) &&
+                              NativeGetVehiclePedIsIn(g_fire.crew[0], false) == g_fire.truckRef);
+        ReleaseAndDepartFireUnit("cancelled", driverInTruck);
+    }
+
+    static void MaintainFire(ULONGLONG now) {
+        if (!g_fire.active) return;
+        if ((now - g_fire.lastPollMs) < 500ULL) return;
+        g_fire.lastPollMs = now;
+
+        const ULONGLONG totalElapsed = now - g_fire.dispatchedMs;
+        if (totalElapsed >= 180000ULL) {
+            ReleaseAndDepartFireUnit("max_lifetime", true);
+            return;
+        }
+        if (!IsAliveVehicle(g_fire.truckRef)) {
+            ReleaseAndDepartFireUnit("truck_lost", false);
+            return;
+        }
+        int aliveCrew = 0;
+        for (int i = 0; i < g_fire.crewCount; ++i) {
+            if (IsAlivePed(g_fire.crew[i])) ++aliveCrew;
+        }
+        if (aliveCrew == 0) {
+            ReleaseAndDepartFireUnit("crew_lost", false);
+            return;
+        }
+
+        const Vec3 truckPos = NativeGetEntityCoords(g_fire.truckRef);
+        const float dCall = Dist3(truckPos, g_fire.callPos);
+        const float dPark = Dist3(truckPos, g_fire.parkPos);
+        const float spd   = NativeGetEntitySpeed(g_fire.truckRef);
+
+        if (g_fire.phase == FIRE_EN_ROUTE) {
+            const ULONGLONG phaseElapsed = now - g_fire.phaseStartMs;
+            if (!g_fire.lightsRefreshed && phaseElapsed >= 1500ULL) {
+                NativeSetVehicleSiren(g_fire.truckRef, true, true);
+                g_fire.lightsRefreshed = true;
+            }
+            if (dCall <= 22.0f || dPark <= 14.0f ||
+                (dCall <= 30.0f && spd < 0.8f && phaseElapsed >= 8000ULL)) {
+                g_fire.phase        = FIRE_ON_SCENE;
+                g_fire.phaseStartMs = now;
+                g_fire.sceneQuietMs = 0;
+                NativeSetVehicleSiren(g_fire.truckRef, true, false);
+                for (int i = 0; i < g_fire.crewCount; ++i) {
+                    if (IsAlivePed(g_fire.crew[i]) && NativeIsPedInAnyVehicle(g_fire.crew[i], false)) {
+                        NativeTaskLeaveAnyVehicle(g_fire.crew[i], 0, 0);
+                    }
+                }
+                Log("callVCPD [911:fire]: arrived at call location (dCall=%.1fm dPark=%.1fm)", dCall, dPark);
+                return;
+            }
+            if (phaseElapsed >= 95000ULL) {
+                ReleaseAndDepartFireUnit("route_timeout", true);
+                return;
+            }
+            if (dPark + 2.0f < g_fire.bestDist) {
+                const bool crossedNear = (g_fire.bestDist > 110.0f && dPark <= 110.0f);
+                g_fire.bestDist = dPark;
+                g_fire.lastImproveMs = now;
+                if (crossedNear && IsAlivePed(g_fire.crew[0])) {
+                    NativeTaskVehicleDriveToCoord(g_fire.crew[0], g_fire.truckRef, g_fire.parkPos,
+                                                  28.0f, DRIVING_STYLE_EMERGENCY, 10.0f);
+                    g_fire.lastDriveCmdMs = now;
+                }
+            }
+            if (dPark > 20.0f && spd < 1.0f) {
+                if (g_fire.stalledSinceMs == 0) g_fire.stalledSinceMs = now;
+            } else {
+                g_fire.stalledSinceMs = 0;
+            }
+            if (dPark > 20.0f && g_fire.stalledSinceMs != 0 &&
+                (now - g_fire.stalledSinceMs) >= 7000ULL &&
+                (now - g_fire.lastImproveMs) >= 7000ULL &&
+                (now - g_fire.lastDriveCmdMs) >= 8000ULL &&
+                IsAlivePed(g_fire.crew[0])) {
+                NativeSetVehicleSiren(g_fire.truckRef, true, true);
+                NativeTaskVehicleDriveToCoord(g_fire.crew[0], g_fire.truckRef, g_fire.parkPos,
+                                              28.0f, DRIVING_STYLE_EMERGENCY, 10.0f);
+                g_fire.lastDriveCmdMs = now;
+                g_fire.stalledSinceMs = 0;
+                Log("callVCPD [911:fire]: reissued drive command (dPark=%.1fm spd=%.1f)", dPark, spd);
+            }
+            if ((now - g_fire.lastDiagMs) >= 5000ULL) {
+                g_fire.lastDiagMs = now;
+                Log("callVCPD [911:fire:diag] phase=en_route dCall=%.1fm dPark=%.1fm spd=%.1f crew=%d",
+                    dCall, dPark, spd, aliveCrew);
+            }
+            return;
+        }
+
+        if (g_fire.phase == FIRE_ON_SCENE) {
+            const ULONGLONG sceneElapsed = now - g_fire.phaseStartMs;
+            if (sceneElapsed < 2000ULL) return;
+
+            if (g_fire.hasFireTarget) {
+                bool stillBurning = false;
+                if (g_fire.targetEnt.Valid()) {
+                    stillBurning = DoesEntityExist(g_fire.targetEnt) && NativeIsEntityOnFire(g_fire.targetEnt);
+                } else {
+                    float dummyD2 = 0.0f;
+                    stillBurning = (FindNearestActiveCFire(g_fire.targetFirePos, 6.0f, dummyD2) != 0) ||
+                                   (NativeGetNumberOfFiresInRange(g_fire.targetFirePos, 6.0f) > 0);
+                }
+                if (!stillBurning || g_fire.suppressStep >= 4) {
+                    g_fire.didExtinguish = true;
+                    g_fire.hasFireTarget = false;
+                    g_fire.targetEnt = {0, 0};
+                    for (int i = 0; i < g_fire.crewCount; ++i) {
+                        g_fire.crewHosing[i] = false;
+                        if (IsAlivePed(g_fire.crew[i])) NativeClearPedTasks(g_fire.crew[i]);
+                    }
+                    Log("callVCPD [911:fire]: fire target suppressed (step=%d)", g_fire.suppressStep);
+                }
+            }
+
+            if (!g_fire.hasFireTarget) {
+                Vec3 fPos{};
+                EntityRef fEnt{};
+                if (FindSceneFireTarget(g_fire.callPos, 45.0f, fPos, fEnt)) {
+                    g_fire.hasFireTarget  = true;
+                    g_fire.targetEnt      = fEnt;
+                    g_fire.targetFirePos  = fPos;
+                    g_fire.suppressStep   = 0;
+                    g_fire.targetStartMs  = now;
+                    g_fire.lastSuppressMs = now;
+                    g_fire.sceneQuietMs   = 0;
+                    static constexpr float kAngles[4] = { 0.0f, 1.5707963f, 3.1415927f, 4.7123890f };
+                    for (int i = 0; i < g_fire.crewCount; ++i) {
+                        g_fire.crewHosing[i] = false;
+                        if (!IsAlivePed(g_fire.crew[i]) || NativeIsPedInAnyVehicle(g_fire.crew[i], false)) continue;
+                        Vec3 dest{
+                            fPos.x + std::cos(kAngles[i & 3]) * 5.5f,
+                            fPos.y + std::sin(kAngles[i & 3]) * 5.5f,
+                            fPos.z
+                        };
+                        NativeTaskGoToCoordAnyMeans(g_fire.crew[i], dest, 2.0f);
+                    }
+                    Log("callVCPD [911:fire]: engaging fire target at (%.1f,%.1f,%.1f) ent=%d",
+                        fPos.x, fPos.y, fPos.z, fEnt.Valid() ? 1 : 0);
+                } else {
+                    if (g_fire.sceneQuietMs == 0) g_fire.sceneQuietMs = now;
+                    const ULONGLONG quietDur = now - g_fire.sceneQuietMs;
+                    const ULONGLONG waitLimit = g_fire.didExtinguish ? 4000ULL : 6000ULL;
+                    if (quietDur >= waitLimit || sceneElapsed >= 90000ULL) {
+                        g_fire.phase        = FIRE_BOARDING;
+                        g_fire.phaseStartMs = now;
+                        for (int i = 0; i < g_fire.crewCount; ++i) {
+                            g_fire.crewHosing[i] = false;
+                            if (IsAlivePed(g_fire.crew[i])) {
+                                NativeClearPedTasks(g_fire.crew[i]);
+                                NativeTaskEnterVehicle(g_fire.crew[i], g_fire.truckRef, 12000, i - 1, 2.0f, 1);
+                            }
+                        }
+                        Log("callVCPD [911:fire]: scene clear, crew boarding");
+                        return;
+                    }
+                }
+            } else {
+                int hosingCount = 0;
+                for (int i = 0; i < g_fire.crewCount; ++i) {
+                    if (!IsAlivePed(g_fire.crew[i]) || NativeIsPedInAnyVehicle(g_fire.crew[i], false)) continue;
+                    if (!g_fire.crewHosing[i]) {
+                        Vec3 pPos = NativeGetEntityCoords(g_fire.crew[i]);
+                        if (Dist3(pPos, g_fire.targetFirePos) <= 7.5f ||
+                            (now - g_fire.targetStartMs) >= 12000ULL) {
+                            g_fire.crewHosing[i] = true;
+                            const float headingRad = std::atan2(-(g_fire.targetFirePos.x - pPos.x),
+                                                                (g_fire.targetFirePos.y - pPos.y));
+                            NativeTaskTurnPedToFaceCoord(g_fire.crew[i], g_fire.targetFirePos, 1000);
+                            NativeTaskStartScenarioInPlaceHash(g_fire.crew[i], SCENARIO_HOSE_WORK, headingRad);
+                        }
+                    }
+                    if (g_fire.crewHosing[i]) ++hosingCount;
+                }
+                if (hosingCount > 0 && (now - g_fire.lastSuppressMs) >= 3500ULL) {
+                    g_fire.lastSuppressMs = now;
+                    ++g_fire.suppressStep;
+                    float rad = 2.5f * static_cast<float>(g_fire.suppressStep);
+                    if (rad > 8.0f) rad = 8.0f;
+                    NativeStopFireInRange(g_fire.targetFirePos, rad);
+                    if (g_fire.suppressStep >= 2 && g_fire.targetEnt.Valid() && DoesEntityExist(g_fire.targetEnt)) {
+                        NativeStopEntityFire(g_fire.targetEnt);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (g_fire.phase == FIRE_BOARDING) {
+            bool allSeated = true;
+            for (int i = 0; i < g_fire.crewCount; ++i) {
+                if (!IsAlivePed(g_fire.crew[i])) continue;
+                if (!NativeIsPedInAnyVehicle(g_fire.crew[i], false) ||
+                    NativeGetVehiclePedIsIn(g_fire.crew[i], false) != g_fire.truckRef) {
+                    allSeated = false;
+                    break;
+                }
+            }
+            if (allSeated || (now - g_fire.phaseStartMs) >= 12000ULL) {
+                if (g_fire.crewCount > 0 && IsAlivePed(g_fire.crew[0]) &&
+                    (!NativeIsPedInAnyVehicle(g_fire.crew[0], false) ||
+                     NativeGetVehiclePedIsIn(g_fire.crew[0], false) != g_fire.truckRef)) {
+                    NativeSetPedIntoVehicle(g_fire.crew[0], g_fire.truckRef, -1);
+                }
+                ReleaseAndDepartFireUnit(g_fire.didExtinguish ? "extinguished" : "scene_clear", true);
+            }
+        }
+    }
+
+    static void DispatchMedical(ULONGLONG now) {
+        EntityRef player = GetPlayerPed();
+        if (!player.Valid() || !DoesEntityExist(player) || !g_buildVerified || !g_fnBuildRef) {
+            g_med.noEmergUntilMs = now + 2500ULL;
+            return;
+        }
+        Vec3 playerPos = NativeGetEntityCoords(player);
+        const float maxR = g_cfg.emergency_scan_radius;
+        const float maxR2 = maxR * maxR;
+
+        EntityCand cands[64];
+        int candCount = 0;
+
+        PoolMeta pp{};
+        if (ReadPoolMeta(RVA_PED_POOL, pp)) {
+            const uint32_t limit = pp.count < 1024u ? pp.count : 1024u;
+            for (uint32_t i = 0; i < limit && candCount < 64; ++i) {
+                if (pp.flags > 0x10000ULL && pp.mask != 0) {
+                    uint32_t fl = 0;
+                    if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
+                    if ((fl & pp.mask) != pp.mask) continue;
+                }
+                uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
+                uint32_t handle = 0;
+                if (!SafeReadT(pedObj + 0x9C, handle) || handle == 0) continue;
+                if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
+                if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
+
+                EntityRef pRef{};
+                g_fnBuildRef(reinterpret_cast<void*>(pedObj), &pRef, 2);
+                if (!pRef.Valid() || pRef == player || !DoesEntityExist(pRef) || IsOurVirtualAnchor(pRef)) continue;
+                if (IsPedAPlayer(pRef) || !IsPedHuman(pRef)) continue;
+
+                float d2 = DistSq3(NativeGetEntityCoords(pRef), playerPos);
+                if (d2 > maxR2) continue;
+
+                const bool isDeadPed = IsEntityDead(pRef) ||
+                                       IsPedDeadOrDying(pRef) ||
+                                       NativeIsPedFatallyInjured(pRef);
+                bool prio0 = isDeadPed || NativeWasPedKnockedOut(pRef);
+                int32_t hp = 0, maxHp = 0;
+                bool prio1 = false;
+                if (!prio0) {
+                    hp = NativeGetEntityHealth(pRef);
+                    maxHp = NativeGetEntityMaxHealth(pRef);
+                    prio1 = NativeIsPedRagdoll(pRef) ||
+                            (hp > 0 && maxHp > 0 && hp < maxHp);
+                }
+                if (!prio0 && !prio1) continue;
+
+                cands[candCount++] = { pRef, prio0 ? 0 : 1, d2, handle, isDeadPed };
+            }
+        }
+
+        SortCandidates(cands, candCount);
+        if (candCount > 0) {
+            EnableEmergencyScannerAudio(now, 6000ULL, "pre_911_medical");
+        }
+        int rejectedLogged = 0;
+        for (int i = 0; i < candCount; ++i) {
+            int32_t incId = NativeCreateIncidentWithPed(cands[i].ref);
+            if (incId < 0 && g_fnGetPedInjuryComp && cands[i].handle != 0) {
+                void* injComp = g_fnGetPedInjuryComp(cands[i].handle);
+                uintptr_t compAddr = reinterpret_cast<uintptr_t>(injComp);
+                if (compAddr > 0x10000ULL) {
+                    uint8_t fl16 = 0;
+                    if (SafeReadT(compAddr + 0x16ULL, fl16) && (fl16 & 0x10u) != 0) {
+                        *reinterpret_cast<uint8_t*>(compAddr + 0x16ULL) = static_cast<uint8_t>(fl16 & ~0x10u);
+                        incId = NativeCreateIncidentWithPed(cands[i].ref);
+                        Log("callVCPD [911:med]: cleared stale injury flag 0x10 on cand handle=0x%X dead=%d dist=%.1fm -> incId=%d",
+                            cands[i].handle, cands[i].isDead ? 1 : 0, std::sqrt(cands[i].distSq), incId);
+                    }
+                }
+            }
+            if (incId < 0) {
+                if (rejectedLogged < 4) {
+                    ++rejectedLogged;
+                    Log("callVCPD [911:med]: cand[%d] handle=0x%X prio=%d dead=%d dist=%.1fm rejected by CreateIncidentWithPed",
+                        i, cands[i].handle, cands[i].priority, cands[i].isDead ? 1 : 0, std::sqrt(cands[i].distSq));
+                }
+                continue;
+            }
+            Vec3 rawPos = NativeGetEntityCoords(cands[i].ref);
+            Vec3 roadPos = rawPos;
+            float roadHd = 0.0f;
+            if (!NativeGetClosestVehicleNodeWithHeading(rawPos, roadPos, roadHd, 1)) {
+                roadPos = rawPos;
+            }
+            NativeSetIncidentDispatchEnabled(incId, true);
+            bool accel = (AccelerateIncidentResponse(incId, "med") > 0);
+            g_med.active = true;
+            g_med.incidentId = incId;
+            g_med.targetPos = roadPos;
+            g_med.dispatchedMs = now;
+            g_med.lastPollMs = now;
+            g_med.lastDiagMs = now;
+            g_med.lastNudgeMs = 0;
+            g_med.lastImproveMs = now;
+            g_med.bestUnitDist = 9999.0f;
+            g_med.stalledSinceMs = 0;
+            g_med.anchorRemovedMs = 0;
+            g_med.noEmergUntilMs = 0;
+            g_med.hasAccelerated = accel;
+            Log("callVCPD [911:med]: native injury incident created incId=%d prio=%d dead=%d dist=%.1fm",
+                incId, cands[i].priority, cands[i].isDead ? 1 : 0, std::sqrt(cands[i].distSq));
+            LogIncidentDiag("med", incId, 0, &g_med.targetPos);
+            return;
+        }
+
+        // Virtual-anchor fallback for Medical (non-invincible dead stealth ped directly at player's feet)
+        EntityRef anchorRef{};
+        if (SpawnAnchorPedAtPos(player, playerPos, /*invincible=*/false, anchorRef)) {
+            NativeSetEntityHealth(anchorRef, 0);
+            vh::scriptWait(50);
+            if (g_stopRequested.load(std::memory_order_acquire) || !DoesEntityExist(anchorRef)) {
+                DestroyVirtualAnchor(anchorRef);
+                g_med.noEmergUntilMs = now + 2500ULL;
+                return;
+            }
+            MakeVirtualAnchorStealth(anchorRef, false);
+            EnableEmergencyScannerAudio(now, 6000ULL, "pre_911_medical");
+
+            int32_t incId = NativeCreateIncidentWithPed(anchorRef);
+            if (incId < 0) {
+                vh::scriptWait(100);
+                incId = NativeCreateIncidentWithPed(anchorRef);
+            }
+            if (incId >= 0) {
+                NativeSetIncidentDispatchEnabled(incId, true);
+                bool accel = (AccelerateIncidentResponse(incId, "med") > 0);
+                g_med.active = true;
+                g_med.incidentId = incId;
+                g_med.anchorRef = anchorRef;
+                g_med.targetPos = playerPos;
+                g_med.dispatchedMs = now;
+                g_med.lastPollMs = now;
+                g_med.lastDiagMs = now;
+                g_med.lastNudgeMs = 0;
+                g_med.lastImproveMs = now;
+                g_med.bestUnitDist = 9999.0f;
+                g_med.stalledSinceMs = 0;
+                g_med.anchorRemovedMs = 0;
+                g_med.noEmergUntilMs = 0;
+                g_med.hasAccelerated = accel;
+                Log("callVCPD [911:med]: virtual-anchor injury incident created at player feet incId=%d cands=%d pos=(%.1f,%.1f,%.1f)",
+                    incId, candCount, playerPos.x, playerPos.y, playerPos.z);
+                LogIncidentDiag("med", incId, 0, &g_med.targetPos);
+                return;
+            }
+            DestroyVirtualAnchor(anchorRef);
+        }
+
+        g_med.noEmergUntilMs = now + 2500ULL;
+        Log("callVCPD [911:med]: no injured/dead NPC nearby and anchor fallback failed (cands=%d, r=%.0fm)", candCount, maxR);
+    }
+
+    static void CleanupIncidentAnchor(IncidentState& s) {
+        if (s.anchorRef.Valid()) {
+            DestroyVirtualAnchor(s.anchorRef);
+        }
+    }
+
+    static void CancelIncident(IncidentState& s, const char* tag) {
+        if (s.active && s.incidentId >= 0) {
+            NativeDeleteIncident(s.incidentId);
+            Log("callVCPD [911:%s]: cancelled incId=%d", tag, s.incidentId);
+        }
+        CleanupIncidentAnchor(s);
+        s.active = false;
+        s.incidentId = -1;
+        s.anchorRemovedMs = 0;
+    }
+
+    static void MaintainIncident(IncidentState& s, ULONGLONG now, const char* tag) {
+        if (!s.active) return;
+        if (s.anchorRef.Valid() && DoesEntityExist(s.anchorRef)) {
+            MakeVirtualAnchorStealth(s.anchorRef, false);
+        }
+        const ULONGLONG elapsed = now - s.dispatchedMs;
+        if (elapsed < 1500ULL) return;
+        if ((now - s.lastPollMs) < 500ULL) return;
+        s.lastPollMs = now;
+
+        if (s.anchorRemovedMs != 0 && (now - s.anchorRemovedMs) >= 1500ULL) {
+            if (s.incidentId >= 0 && NativeIsIncidentValid(s.incidentId, 0)) {
+                NativeDeleteIncident(s.incidentId);
+            }
+            Log("callVCPD [911:%s]: closed virtual-anchor incident after arrival (incId=%d)",
+                tag, s.incidentId);
+            s.active = false;
+            s.incidentId = -1;
+            s.anchorRemovedMs = 0;
+            return;
+        }
+
+        if (elapsed >= 180000ULL || !NativeIsIncidentValid(s.incidentId, 0)) {
+            Log("callVCPD [911:%s]: incident ended naturally (incId=%d elapsed=%llums)",
+                tag, s.incidentId, static_cast<unsigned long long>(elapsed));
+            CleanupIncidentAnchor(s);
+            s.active = false;
+            s.incidentId = -1;
+            s.anchorRemovedMs = 0;
+            return;
+        }
+
+        uint16_t numUnits = 0;
+        void* inc = (g_buildVerified && g_fnFindIncById && s.incidentId >= 0)
+            ? g_fnFindIncById(s.incidentId) : nullptr;
+        if (reinterpret_cast<uintptr_t>(inc) > 0x10000) {
+            SafeReadT(reinterpret_cast<uintptr_t>(inc) + 0x20, numUnits);
+        }
+
+        if (elapsed <= 15000ULL || numUnits == 0) {
+            if (AccelerateIncidentResponse(s.incidentId, tag) > 0) {
+                s.hasAccelerated = true;
+            }
+        }
+
+        if (numUnits > 0 && g_fnGetIncEntities && g_fnBuildRef && inc) {
+            void* ents[16] = {};
+            int n = g_fnGetIncEntities(inc, ents, 16);
+            EntityRef drvRef{}, vehRef{};
+            float dTarget = 0.0f, spd = 0.0f;
+            bool foundDriver = false;
+            bool anyResponderOnFootNear = false;
+            for (int i = 0; i < n; ++i) {
+                uintptr_t eAddr = reinterpret_cast<uintptr_t>(ents[i]);
+                if (eAddr <= 0x10000) continue;
+                uint8_t etype = 0;
+                if (!SafeReadT(eAddr + 0x30, etype) || etype != 3) continue;
+                EntityRef pRef{};
+                g_fnBuildRef(ents[i], &pRef, 2);
+                if (!pRef.Valid() || !IsAlivePed(pRef)) continue;
+                if (!NativeIsPedInAnyVehicle(pRef, false)) {
+                    if (Dist3(NativeGetEntityCoords(pRef), s.targetPos) <= 35.0f) {
+                        anyResponderOnFootNear = true;
+                    }
+                    continue;
+                }
+                if (foundDriver) continue;
+                EntityRef v = NativeGetVehiclePedIsIn(pRef, false);
+                if (!v.Valid() || !IsAliveVehicle(v) || NativeGetPedInVehicleSeat(v, -1) != pRef) continue;
+                drvRef = pRef;
+                vehRef = v;
+                dTarget = Dist3(NativeGetEntityCoords(v), s.targetPos);
+                spd = NativeGetEntitySpeed(v);
+                foundDriver = true;
+            }
+
+            if (s.anchorRef.Valid() &&
+                (anyResponderOnFootNear || (foundDriver && dTarget <= 20.0f && spd < 0.8f))) {
+                DestroyVirtualAnchor(s.anchorRef);
+                s.anchorRemovedMs = now;
+                Log("callVCPD [911:%s]: unit arrived on scene, removed virtual anchor before air-kneeling (incId=%d dTarget=%.1fm spd=%.1f onFoot=%d)",
+                    tag, s.incidentId, dTarget, spd, anyResponderOnFootNear ? 1 : 0);
+                return;
+            }
+
+            if (foundDriver) {
+                if (dTarget + 2.0f < s.bestUnitDist) {
+                    s.bestUnitDist = dTarget;
+                    s.lastImproveMs = now;
+                }
+                if (dTarget > 30.0f && spd < 1.0f) {
+                    if (s.stalledSinceMs == 0) s.stalledSinceMs = now;
+                } else {
+                    s.stalledSinceMs = 0;
+                }
+                if (dTarget > 30.0f && s.stalledSinceMs != 0 &&
+                    (now - s.stalledSinceMs) >= 8000ULL &&
+                    (now - s.lastImproveMs) >= 8000ULL &&
+                    (now - s.lastNudgeMs) >= 10000ULL) {
+                    NativeSetVehicleSiren(vehRef, true);
+                    NativeTaskVehicleDriveToCoord(drvRef, vehRef, s.targetPos,
+                                                  22.0f, DRIVING_STYLE_EMERGENCY, 12.0f);
+                    s.lastNudgeMs = now;
+                    s.stalledSinceMs = 0;
+                    Log("callVCPD [911:%s:nudge] incId=%d dTarget=%.1fm best=%.1fm spd=%.1f",
+                        tag, s.incidentId, dTarget, s.bestUnitDist, spd);
+                }
+            } else {
+                s.stalledSinceMs = 0;
+            }
+        }
+
+        if ((now - s.lastDiagMs) >= 5000ULL) {
+            s.lastDiagMs = now;
+            LogIncidentDiag(tag, s.incidentId, elapsed, &s.targetPos);
+        }
+    }
+
+    static BtnState GetButtonState(int svcIdx, ULONGLONG now) {
+        if (svcIdx == SVC_POLICE) {
+            if (g_police.active) return BTN_EN_ROUTE;
+            if (now < g_police.noEmergUntilMs) return BTN_NO_EMERGENCY;
+            return BTN_NORMAL;
+        }
+        if (svcIdx == SVC_FIRE) {
+            if (g_fire.active) return BTN_EN_ROUTE;
+            if (now < g_fire.noEmergUntilMs) return BTN_NO_EMERGENCY;
+            return BTN_NORMAL;
+        }
+        if (g_med.active) return BTN_EN_ROUTE;
+        if (now < g_med.noEmergUntilMs) return BTN_NO_EMERGENCY;
+        return BTN_NORMAL;
+    }
+
+    static void ToggleService(int svcIdx, ULONGLONG now) {
+        if (svcIdx == SVC_POLICE) {
+            if (g_police.active) CancelPolice();
+            else DispatchPolice(now);
+        } else if (svcIdx == SVC_FIRE) {
+            if (g_fire.active) CancelFire();
+            else DispatchFire(now);
+        } else if (svcIdx == SVC_MEDICAL) {
+            if (g_med.active) CancelIncident(g_med, "med");
+            else DispatchMedical(now);
+        }
+    }
+
+    static void Maintain(ULONGLONG now) {
+        MaintainPolice(now);
+        MaintainFire(now);
+        MaintainIncident(g_med, now, "med");
+    }
+
+    static void Shutdown() {
+        CancelPolice();
+        CancelFire();
+        CancelIncident(g_med, "med");
+    }
+}
+
+static void MaintainEmergencyScanner(ULONGLONG now) {
     if (!g_buildVerified) return;
     const int32_t ov = g_scanner.ReadManualOverride();
     if (ov != 0) {
@@ -1201,10 +3257,10 @@ static void MaintainBlueCircleScanner(ULONGLONG now) {
         uint8_t scannerEnabled = 0;
         int res = g_scanner.Maintain(now, ov > 0, 3000ULL, &prevMode, &scannerEnabled);
         if (res > 0) {
-            Log("callVCPD: police scanner 2D audio ENABLED (mode %d -> 2, scannerEnabled=%u, reason=manual_force_on)",
+            Log("callVCPD: emergency scanner 2D audio ENABLED (mode %d -> 2, scannerEnabled=%u, reason=manual_force_on)",
                 prevMode, static_cast<unsigned>(scannerEnabled));
         } else if (res < 0) {
-            Log("callVCPD: police scanner 2D audio DISABLED (mode -> 0, reason=manual_force_off)");
+            Log("callVCPD: emergency scanner 2D audio DISABLED (mode -> 0, reason=manual_force_off)");
         }
         SetAmbientScanner2D(ov > 0);
         return;
@@ -1213,26 +3269,26 @@ static void MaintainBlueCircleScanner(ULONGLONG now) {
     if (!g_cfg.blue_circle_scanner_audio) {
         if (g_scanner.boostActive) {
             int res = g_scanner.Maintain(now, false);
-            if (res < 0) Log("callVCPD: police scanner 2D audio restored to default (mode -> 0, reason=disabled)");
+            if (res < 0) Log("callVCPD: emergency scanner 2D audio restored (mode -> 0, reason=disabled)");
         }
         return;
     }
-    int activeIncidents = CountActiveLawIncidents();
-    bool hasBlueCircle = (activeIncidents > 0) || HasActiveOrPendingVirtualAnchor(now);
+    int activeIncidents = CountActiveEmergencyIncidents();
+    bool hasEmergency = (activeIncidents > 0) || ems911::HasActiveDispatch();
     int32_t prevMode = 0;
     uint8_t scannerEnabled = 0;
-    int res = g_scanner.Maintain(now, hasBlueCircle, 3000ULL, &prevMode, &scannerEnabled);
+    int res = g_scanner.Maintain(now, hasEmergency, 3000ULL, &prevMode, &scannerEnabled);
     if (res > 0) {
-        Log("callVCPD: police scanner 2D audio ENABLED (mode %d -> 2, scannerEnabled=%u, reason=%s)",
+        Log("callVCPD: emergency scanner 2D audio ENABLED (mode %d -> 2, scannerEnabled=%u, reason=%s)",
             prevMode, static_cast<unsigned>(scannerEnabled),
-            activeIncidents > 0 ? "active_blue_circle" : "pending_anchor");
+            activeIncidents > 0 ? "active_emergency_incident" : "active_911_dispatch");
     } else if (res < 0) {
-        Log("callVCPD: police scanner 2D audio restored to default (mode -> 0, reason=no_blue_circle)");
+        Log("callVCPD: emergency scanner 2D audio restored (mode -> 0, reason=no_emergency)");
     }
 }
 
 // ============================================================================
-// Input State (preserving full v2.6 gamepad + keyboard support)
+// Input State (3D Phone App Mode Only: Arrows, Space=Confirm, Ctrl=Exit)
 // ============================================================================
 #ifndef VK_GAMEPAD_A
 #define VK_GAMEPAD_A 0xC3
@@ -1240,914 +3296,50 @@ static void MaintainBlueCircleScanner(ULONGLONG now) {
 #ifndef VK_GAMEPAD_B
 #define VK_GAMEPAD_B 0xC4
 #endif
-#ifndef VK_GAMEPAD_LEFT_TRIGGER
-#define VK_GAMEPAD_LEFT_TRIGGER 0xC9
-#endif
 #ifndef VK_GAMEPAD_DPAD_UP
 #define VK_GAMEPAD_DPAD_UP 0xCB
 #endif
 #ifndef VK_GAMEPAD_DPAD_DOWN
 #define VK_GAMEPAD_DPAD_DOWN 0xCC
 #endif
-#ifndef VK_GAMEPAD_DPAD_LEFT
-#define VK_GAMEPAD_DPAD_LEFT 0xCD
-#endif
-#ifndef VK_GAMEPAD_DPAD_RIGHT
-#define VK_GAMEPAD_DPAD_RIGHT 0xCE
-#endif
 
 static volatile ULONGLONG g_ready_tick = 0;
-static std::atomic<bool>  g_menu_open{false};
 static std::atomic<bool>  g_phone_app_open{false};
-static std::atomic<bool>  g_drain_active{false};
-static std::atomic<uint32_t> g_held_menu_mask{0};
-static int                g_sel        = 1;
-static std::atomic<bool>  g_lt_down{false};
-
-static std::atomic<bool> g_open_req{false};
-static std::atomic<bool> g_up_req{false};
-static std::atomic<bool> g_down_req{false};
-static std::atomic<bool> g_ok_req{false};
-static std::atomic<bool> g_cancel_req{false};
-static std::atomic<bool> g_phone_up_req{false};
-static std::atomic<bool> g_phone_down_req{false};
-static std::atomic<bool> g_phone_left_req{false};
-static std::atomic<bool> g_phone_right_req{false};
-static std::atomic<bool> g_phone_ok_req{false};
-static std::atomic<bool> g_phone_back_req{false};
-static std::atomic<bool> g_stopRequested{false};
-
-static ULONGLONG g_drain_start_ms   = 0;
-static ULONGLONG g_drain_release_ms = 0;
-static constexpr ULONGLONG DRAIN_MAX_HOLD_MS = 1500;
-
-static uint32_t MenuKeyBit(DWORD key) {
-    uint32_t bit = 0;
-    switch (key) {
-        case VK_GAMEPAD_A:            bit |= (1u << 0);  break;
-        case VK_GAMEPAD_B:            bit |= (1u << 1);  break;
-        case VK_GAMEPAD_DPAD_UP:      bit |= (1u << 2);  break;
-        case VK_GAMEPAD_DPAD_DOWN:    bit |= (1u << 3);  break;
-        case VK_GAMEPAD_DPAD_LEFT:    bit |= (1u << 4);  break;
-        case VK_GAMEPAD_LEFT_TRIGGER: bit |= (1u << 5);  break;
-        case VK_RETURN:               bit |= (1u << 6);  break;
-        case VK_BACK:                 bit |= (1u << 7);  break;
-        case VK_ESCAPE:               bit |= (1u << 8);  break;
-        case VK_UP:                   bit |= (1u << 9);  break;
-        case VK_DOWN:                 bit |= (1u << 10); break;
-        case VK_LEFT:                 bit |= (1u << 12); break;
-        case VK_RIGHT:                bit |= (1u << 13); break;
-        case VK_GAMEPAD_DPAD_RIGHT:   bit |= (1u << 14); break;
-        default: break;
-    }
-    if (key != 0 && key == g_cfg.open_key) {
-        bit |= (1u << 11);
-    }
-    return bit;
-}
+static std::atomic<bool>  g_phone_up_req{false};
+static std::atomic<bool>  g_phone_down_req{false};
+static std::atomic<bool>  g_phone_ok_req{false};
+static std::atomic<bool>  g_phone_back_req{false};
 
 static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDownBefore, BOOL isUpNow) {
-    // Always track physical press/release state first (ViceHook dispatches OnKey from unhooked input)
-    uint32_t kbit = MenuKeyBit(key);
-    if (kbit != 0) {
-        if (isUpNow) {
-            g_held_menu_mask.fetch_and(~kbit, std::memory_order_release);
-        } else {
-            g_held_menu_mask.fetch_or(kbit, std::memory_order_release);
-        }
-    }
-    if (key == VK_GAMEPAD_LEFT_TRIGGER) {
-        g_lt_down.store(!isUpNow, std::memory_order_release);
-    }
-
-    const bool menuOpen = g_menu_open.load(std::memory_order_acquire);
-    const bool phoneAppOpen = g_phone_app_open.load(std::memory_order_acquire);
-    const bool draining = g_drain_active.load(std::memory_order_acquire);
-
-    // Only call ViceHook's lightweight bitmask blockGameInput for legacy 2D overlay / drain.
-    // Native Settings-clone phone screen (ui_mode=1) needs native Up/Down/Accept/Back input.
-    if ((menuOpen || draining) && g_cfg.block_controls) {
-        if (vh::blockGameInput) vh::blockGameInput(vh::BLOCK_KEYBOARD | vh::BLOCK_PAD_NAV);
-    }
-
-    if (key == VK_GAMEPAD_LEFT_TRIGGER) return;
-
-    const bool fresh_press = (!wasDownBefore && !isUpNow);
-    if (!fresh_press) return;
+    if (!g_phone_app_open.load(std::memory_order_acquire)) return;
+    if (wasDownBefore || isUpNow) return;
     if (g_ready_tick == 0) return;
 
-    if (!menuOpen) {
-        if (phoneAppOpen) {
-            if (key == VK_UP || key == VK_GAMEPAD_DPAD_UP) {
-                g_phone_up_req.store(true, std::memory_order_release);
-            } else if (key == VK_DOWN || key == VK_GAMEPAD_DPAD_DOWN) {
-                g_phone_down_req.store(true, std::memory_order_release);
-            } else if (key == VK_LEFT || key == VK_GAMEPAD_DPAD_LEFT) {
-                g_phone_left_req.store(true, std::memory_order_release);
-            } else if (key == VK_RIGHT || key == VK_GAMEPAD_DPAD_RIGHT) {
-                g_phone_right_req.store(true, std::memory_order_release);
-            } else if (key == VK_RETURN || key == VK_GAMEPAD_A) {
-                g_phone_ok_req.store(true, std::memory_order_release);
-            } else if (key == VK_BACK || key == VK_ESCAPE || key == VK_GAMEPAD_B) {
-                g_phone_back_req.store(true, std::memory_order_release);
-            }
-            return;
-        }
-        // Ignore re-open requests while post-close drain is still flushing the closing button
-        if (draining) return;
-        if (g_cfg.ui_mode != 3) return;
-        if ((key == VK_GAMEPAD_DPAD_LEFT && g_lt_down.load(std::memory_order_acquire)) ||
-            key == g_cfg.open_key) {
-            g_open_req.store(true, std::memory_order_release);
-            if (g_cfg.block_controls && vh::blockGameInput) {
-                vh::blockGameInput(vh::BLOCK_KEYBOARD | vh::BLOCK_PAD_NAV);
-            }
-        }
-        return;
-    }
-
-    if (key == VK_GAMEPAD_A || key == VK_RETURN) {
-        g_ok_req.store(true, std::memory_order_release);
-    } else if (key == VK_GAMEPAD_B || key == VK_BACK || key == VK_ESCAPE || key == g_cfg.open_key) {
-        g_cancel_req.store(true, std::memory_order_release);
-    } else if (key == VK_GAMEPAD_DPAD_UP || key == VK_UP) {
-        g_up_req.store(true, std::memory_order_release);
-    } else if (key == VK_GAMEPAD_DPAD_DOWN || key == VK_DOWN) {
-        g_down_req.store(true, std::memory_order_release);
+    if (key == VK_UP || key == VK_GAMEPAD_DPAD_UP) {
+        g_phone_up_req.store(true, std::memory_order_release);
+    } else if (key == VK_DOWN || key == VK_GAMEPAD_DPAD_DOWN) {
+        g_phone_down_req.store(true, std::memory_order_release);
+    } else if (key == VK_SPACE || key == VK_GAMEPAD_A) {
+        g_phone_ok_req.store(true, std::memory_order_release);
+    } else if (key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL || key == VK_GAMEPAD_B) {
+        g_phone_back_req.store(true, std::memory_order_release);
     }
 }
 
 // ============================================================================
-// Dual-Layer Input Blocking & Post-Close Release Drain (Script Fiber Only)
-// ============================================================================
-static void ApplyInputBlockFrame() {
-    if (!g_cfg.block_controls) return;
-    if (vh::blockGameInput) vh::blockGameInput(vh::BLOCK_KEYBOARD | vh::BLOCK_PAD_NAV);
-    DisableMenuGameControls();
-    DisablePlayerFiring(GetPlayerIndex(), true);
-}
-
-static void StartInputDrain(ULONGLONG now) {
-    if (!g_cfg.block_controls) {
-        DisablePlayerFiring(GetPlayerIndex(), false);
-        return;
-    }
-    g_drain_start_ms   = now;
-    g_drain_release_ms = 0;
-    g_drain_active.store(true, std::memory_order_release);
-    // Keep blocking on the closing frame itself so zero unblocked frames slip between close and drain
-    ApplyInputBlockFrame();
-}
-
-static bool TickInputDrain(ULONGLONG now) {
-    if (!g_drain_active.load(std::memory_order_acquire)) return false;
-
-    uint32_t held = g_held_menu_mask.load(std::memory_order_acquire);
-    const ULONGLONG elapsed = now - g_drain_start_ms;
-
-    if (held != 0 && elapsed < DRAIN_MAX_HOLD_MS) {
-        // Closing key(s) still physically held — keep blocking and reset grace timer
-        g_drain_release_ms = 0;
-        ApplyInputBlockFrame();
-        return true;
-    }
-
-    if (held != 0) {
-        // Safety cap reached (e.g. Alt-Tab dropped a key-up) — clear stale held bits
-        g_held_menu_mask.store(0, std::memory_order_release);
-    }
-
-    if (g_drain_release_ms == 0) {
-        g_drain_release_ms = now;
-    }
-
-    if ((now - g_drain_release_ms) < static_cast<ULONGLONG>(g_cfg.close_block_grace_ms)) {
-        // Post-release grace tail: flush ViceHook 1-frame buffer, VODKA 100ms latch, and CControl edge detector
-        ApplyInputBlockFrame();
-        return true;
-    }
-
-    g_drain_active.store(false, std::memory_order_release);
-    DisablePlayerFiring(GetPlayerIndex(), false);
-    if (g_cfg.debug) {
-        Log("callVCPD: input drain finished (total=%llums, grace=%dms)",
-            static_cast<unsigned long long>(now - g_drain_start_ms), g_cfg.close_block_grace_ms);
-    }
-    return false;
-}
-
-static void WaitFramesWithDrain(DWORD ms) {
-    ULONGLONG start = GetTickCount64();
-    do {
-        if (g_drain_active.load(std::memory_order_acquire)) {
-            TickInputDrain(GetTickCount64());
-        }
-        vh::scriptWait(0);
-    } while (!g_stopRequested.load(std::memory_order_relaxed) &&
-             (GetTickCount64() - start) < static_cast<ULONGLONG>(ms));
-}
-
-static void DrainBeforeBlockingCall(DWORD maxWaitMs) {
-    if (!g_drain_active.load(std::memory_order_acquire)) return;
-    ULONGLONG start = GetTickCount64();
-    while (!g_stopRequested.load(std::memory_order_relaxed) &&
-           g_drain_active.load(std::memory_order_acquire)) {
-        if (!TickInputDrain(GetTickCount64())) break;
-        if ((GetTickCount64() - start) >= static_cast<ULONGLONG>(maxWaitMs)) break;
-        vh::scriptWait(0);
-    }
-}
-
-// ============================================================================
-// Pick an Already-Loaded Civilian Ped 64-bit Model Key (Zero Hardcoding)
-// ============================================================================
-static uint64_t PickLoadedCivilianModelKey(const EntityRef& playerRef, uintptr_t playerVt) {
-    PoolMeta pp{};
-    if (!ReadPoolMeta(RVA_PED_POOL, pp)) return GetEntityModel(playerRef);
-
-    const EntityRef secondaryPed = GetSecondaryPlayerPed();
-    uint64_t fallbackKey = 0;
-
-    uint32_t limit = pp.count < 1024 ? pp.count : 1024;
-    for (uint32_t i = 0; i < limit; ++i) {
-        if (pp.flags > 0x10000ULL && pp.mask != 0) {
-            uint32_t fl = 0;
-            if (!SafeReadT(pp.flags + static_cast<uintptr_t>(i) * 4, fl)) continue;
-            if ((fl & pp.mask) != pp.mask) continue;
-        }
-        uintptr_t pedObj = pp.base + static_cast<uintptr_t>(i) * pp.stride;
-        if (playerVt != 0) {
-            uintptr_t vt = 0;
-            if (!SafeReadT(pedObj, vt) || vt != playerVt) continue;
-        } else {
-            uint8_t etype = 0;
-            if (!SafeReadT(pedObj + 0x30, etype) || etype != 3) continue;
-        }
-        uint32_t handle = 0;
-        if (!SafeReadT(pedObj + 0x9C, handle) || handle == 0) continue;
-        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
-        if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
-        if (g_fnHasC4A && g_fnHasC4A(handle)) continue;
-
-        EntityRef ref{0, 0};
-        g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
-        if (!ref.Valid() || ref == playerRef) continue;
-        if (secondaryPed.Valid() && ref == secondaryPed) continue;
-        if (!DoesEntityExist(ref) || IsPedDeadOrDying(ref) || IsPedAPlayer(ref)) continue;
-        if (IsPedACopFast(handle, ref) || !IsPedHuman(ref)) continue;
-
-        uint64_t key = GetEntityModel(ref);
-        if (key == 0) continue;
-
-        uint32_t rel = GetPedRelGroupDefault(ref);
-        if (rel == HASH_REL_CIVMALE || rel == HASH_REL_CIVFEMALE) {
-            return key; // Ideal: already-loaded ordinary civilian model
-        }
-        if (fallbackKey == 0) fallbackKey = key;
-    }
-
-    if (fallbackKey != 0) return fallbackKey;
-    return GetEntityModel(playerRef);
-}
-
-// ============================================================================
-// Core Dispatch Logic
-// ============================================================================
-static void DispatchLegacyPlayerWanted(const EntityRef& player, int lvl) {
-    EntityRef ref = player;
-    uintptr_t pedObj = g_fnResolve(&ref);
-    if (!pedObj) {
-        Log("callVCPD: entity->ped resolve failed");
-        return;
-    }
-    EnableBlueCircleScannerAudio(GetTickCount64(), 5000ULL, "pre_legacy_dispatch");
-    g_fnRaiseWanted(reinterpret_cast<void*>(pedObj), lvl, 0, 0, 0);
-    WaitFramesWithDrain(150);
-    int wl = GetPedWantedLevel(player);
-    Log("callVCPD [legacy]: player wanted set to %d (game reports %d)", lvl, wl);
-    if (g_cfg.notify && vh::showNotification) {
-        RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-        char msg[128];
-        const int shownLvl = (wl > 0 ? wl : lvl);
-        std::snprintf(msg, sizeof(msg),
-                      IsUiChinese() ? "已上报：%d 星通缉" : "Reported: %d-Star Wanted",
-                      shownLvl);
-        vh::showNotification(msg);
-    }
-}
-
-static bool SubmitUnknownSuspectCrimeAtPos(uintptr_t anchorObj, void* c4a, int lvl,
-                                           const float worldPos4[4], uint32_t roomHash,
-                                           uint32_t& outCrimeHash, int& outDelta) {
-    alignas(16) uint8_t report[0x200] = {};
-    g_fnReportInit(report);
-
-    uint32_t desc[4] = { 0x1Eu, 0u, 0x8000u, 0u };
-    outCrimeHash = 0;
-    g_fnCrimeDescHash(&outCrimeHash, desc);
-
-    g_fnReportSetup(report, outCrimeHash, reinterpret_cast<void*>(anchorObj), nullptr, nullptr, nullptr);
-
-    // Override crime location & room to player's exact standing ground position
-    std::memcpy(report + 0x140, worldPos4, 16);
-    *reinterpret_cast<uint32_t*>(report + 0xD8) = roomHash;
-
-    report[0x15C] = 5;
-    *reinterpret_cast<uint64_t*>(report + 0xE0) |= 0x8ULL; // ONLY 0x08 (unknown suspect, NO 0x40!)
-
-    int targetScore = g_fnThreshold(lvl);
-    if (targetScore < 100) targetScore = 100;
-    int curScore = 0;
-    SafeReadT(reinterpret_cast<uintptr_t>(c4a) + 0x5F28, curScore);
-    outDelta = targetScore - curScore;
-    if (outDelta < 100) outDelta = 100;
-    if (outDelta > 65535) outDelta = 65535;
-    *reinterpret_cast<uint16_t*>(report + 0x158) = static_cast<uint16_t>(outDelta);
-
-    g_fnReportFin(report);
-    g_fnReportCrime(report, nullptr);
-    return true;
-}
-
-static void DispatchVirtualAnchorBlueCircle(const EntityRef& player, int lvl) {
-    if (!g_buildVerified || !vh::spawnPed || !g_fnResolve || !g_fnReportInit ||
-        !g_fnCrimeDescHash || !g_fnReportSetup || !g_fnConvertPos || !g_fnThreshold ||
-        !g_fnReportFin || !g_fnReportCrime) {
-        Log("callVCPD: engine pointers or spawnPed unavailable");
-        if (g_cfg.notify && vh::showNotification) {
-            RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-            vh::showNotification(IsUiChinese()
-                ? "报警失败：ViceHook spawnPed 不可用"
-                : "Dispatch failed: ViceHook spawnPed unavailable");
-        }
-        return;
-    }
-
-    EntityRef playerRef = player;
-    uintptr_t playerObj = g_fnResolve(&playerRef);
-    if (!playerObj) {
-        Log("callVCPD: player entity->ped resolve failed");
-        return;
-    }
-
-    uintptr_t playerVt = 0;
-    SafeReadT(playerObj, playerVt);
-
-    // Convert player's local-cell position [playerObj+0x70] -> true global world coords!
-    alignas(16) float playerLocal4[4] = {};
-    if (!SafeRead(playerObj + 0x70, playerLocal4, 16)) {
-        Log("callVCPD: failed to read player coords");
-        return;
-    }
-    alignas(16) float playerWorld4[4] = {};
-    g_fnConvertPos(playerLocal4, playerWorld4);
-    playerWorld4[3] = 0.0f;
-
-    uint32_t playerRoom = 0;
-    SafeReadT(playerObj + 0xA0, playerRoom);
-
-    uint64_t modelKey = PickLoadedCivilianModelKey(playerRef, playerVt);
-    if (modelKey == 0) {
-        Log("callVCPD: failed to pick loaded civilian model key");
-        if (g_cfg.notify && vh::showNotification) {
-            RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-            vh::showNotification(IsUiChinese()
-                ? "报警失败：未找到可用模型"
-                : "Dispatch failed: no loaded model found");
-        }
-        return;
-    }
-
-    // Spawn dedicated virtual anchor ped underground beneath the player
-    alignas(16) float spawnPos4[4] = {
-        playerWorld4[0],
-        playerWorld4[1],
-        playerWorld4[2] + g_cfg.anchor_z_offset,
-        0.0f
-    };
-
-    EntityRef anchorRef{0, 0};
-    int spawned = vh::spawnPed(modelKey, spawnPos4, 0.0f, &anchorRef);
-    if (!spawned || !anchorRef.Valid() || !DoesEntityExist(anchorRef)) {
-        Log("callVCPD [virtual-anchor]: spawnPed failed (key=0x%016llX pos=(%.1f,%.1f,%.1f) ret=%d)",
-            (unsigned long long)modelKey, spawnPos4[0], spawnPos4[1], spawnPos4[2], spawned);
-        if (g_cfg.notify && vh::showNotification) {
-            RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-            vh::showNotification(IsUiChinese()
-                ? "报警失败：虚拟锚点生成超时"
-                : "Dispatch failed: virtual anchor spawn timed out");
-        }
-        return;
-    }
-
-    // Immediately make anchor completely invisible, collisionless, frozen, invincible, non-reactive
-    MakeVirtualAnchorStealth(anchorRef);
-
-    EntityRef anchorCopy = anchorRef;
-    uintptr_t anchorObj = g_fnResolve(&anchorCopy);
-    uint32_t anchorHandle = 0;
-    if (!anchorObj || !SafeReadT(anchorObj + 0x9C, anchorHandle) || anchorHandle == 0) {
-        Log("callVCPD [virtual-anchor]: failed to resolve spawned anchor ped");
-        DestroyVirtualAnchor(anchorRef);
-        return;
-    }
-
-    void* c4a = EnsureNpcLawComponents(anchorObj, anchorHandle);
-    if (!c4a) {
-        Log("callVCPD [virtual-anchor]: failed to attach C4A/C40 to virtual anchor");
-        DestroyVirtualAnchor(anchorRef);
-        if (g_cfg.notify && vh::showNotification) {
-            RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-            vh::showNotification(IsUiChinese()
-                ? "报警失败：无法初始化警情通道"
-                : "Dispatch failed: unable to init law channel");
-        }
-        return;
-    }
-
-    // Pre-arm 2D police scanner BEFORE submitting the crime report so the very first initial dispatch voice plays
-    EnableBlueCircleScannerAudio(GetTickCount64(), 6000ULL, "pre_dispatch");
-
-    uint32_t crimeHash = 0;
-    int delta = 0;
-    SubmitUnknownSuspectCrimeAtPos(anchorObj, c4a, lvl, playerWorld4, playerRoom, crimeHash, delta);
-
-    WaitFramesWithDrain(250);
-    MakeVirtualAnchorStealth(anchorRef);
-
-    int playerWL   = GetPedWantedLevel(playerRef);
-    int anchorWL   = GetPedWantedLevel(anchorRef);
-    bool anchorInc = IsLawIncidentActive(anchorRef);
-
-    bool usedRaiseFallback = false;
-    if (!anchorInc && anchorWL <= 0 && g_fnRaiseWanted) {
-        usedRaiseFallback = true;
-        EnableBlueCircleScannerAudio(GetTickCount64(), 6000ULL, "pre_dispatch_fallback");
-        g_fnRaiseWanted(reinterpret_cast<void*>(anchorObj), lvl, 0, 0, 0);
-        WaitFramesWithDrain(250);
-        MakeVirtualAnchorStealth(anchorRef);
-        playerWL  = GetPedWantedLevel(playerRef);
-        anchorWL  = GetPedWantedLevel(anchorRef);
-        anchorInc = IsLawIncidentActive(anchorRef);
-    }
-
-    float incPos[4] = {};
-    bool hasIncPtr = false;
-    if (g_fnGetIncident) {
-        void* inc = g_fnGetIncident(anchorHandle, 0, 0);
-        if (inc) {
-            hasIncPtr = SafeRead(reinterpret_cast<uintptr_t>(inc) + 0x2B00, incPos, 16);
-        }
-    }
-
-    alignas(16) float anchorLocal4[4] = {};
-    alignas(16) float anchorWorld4[4] = {};
-    if (SafeRead(anchorObj + 0x70, anchorLocal4, 16)) {
-        g_fnConvertPos(anchorLocal4, anchorWorld4);
-    }
-
-    float incToPlayer = hasIncPtr
-        ? std::sqrt((incPos[0] - playerWorld4[0]) * (incPos[0] - playerWorld4[0]) +
-                    (incPos[1] - playerWorld4[1]) * (incPos[1] - playerWorld4[1]))
-        : -1.0f;
-
-    Log("callVCPD [virtual-anchor]: lvl=%d key=0x%016llX handle=0x%08X fb=%d | playerWorld=(%.1f,%.1f,%.1f) anchorWorld=(%.1f,%.1f,%.1f) incPos=(%.1f,%.1f,%.1f) incToPlayer=%.1fm | playerWL=%d anchorWL=%d anchorInc=%d",
-        lvl, (unsigned long long)modelKey, anchorHandle, usedRaiseFallback ? 1 : 0,
-        playerWorld4[0], playerWorld4[1], playerWorld4[2],
-        anchorWorld4[0], anchorWorld4[1], anchorWorld4[2],
-        incPos[0], incPos[1], incPos[2], incToPlayer,
-        playerWL, anchorWL, anchorInc ? 1 : 0);
-
-    if (anchorInc || anchorWL > 0) {
-        RegisterVirtualAnchor(anchorRef, anchorHandle, anchorInc);
-        if (g_cfg.notify && vh::showNotification) {
-            RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-            char msg[128];
-            std::snprintf(msg, sizeof(msg),
-                          IsUiChinese() ? "已上报：%d 星调查蓝圈（无指定目标）"
-                                        : "Reported: %d-Star Search Area (no target)",
-                          lvl);
-            vh::showNotification(msg);
-        }
-    } else {
-        DestroyVirtualAnchor(anchorRef);
-        if (g_cfg.notify && vh::showNotification) {
-            RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
-            vh::showNotification(IsUiChinese()
-                ? "报警未生成蓝圈（请查看 callVCPD.log）"
-                : "Report did not create search area (see callVCPD.log)");
-        }
-    }
-}
-
-static void FreezeWorld(bool frozen) {
-    SetTimeScale(frozen ? 0.0f : 1.0f);
-    EntityRef p = GetPlayerPed();
-    if (p.Valid()) {
-        FreezeEntityPosition(p, frozen);
-        if (frozen || !g_drain_active.load(std::memory_order_acquire)) {
-            DisablePlayerFiring(GetPlayerIndex(), frozen);
-        }
-    }
-}
-
-// ============================================================================
-// Frame-Gen-Safe Win32 Layered Transparent Overlay Window (GDI+ PARGB)
-// ============================================================================
-namespace layered_ui {
-    static constexpr const wchar_t* kWindowClass = L"callVCPD_LayeredOverlay_v56";
-
-    struct OverlayState {
-        bool     visible   = false;
-        int      rowSel    = 0;
-        bool     isChinese = false;
-        uint64_t seq       = 0;
-    };
-
-    struct SrwGuard {
-        SRWLOCK* lock;
-        explicit SrwGuard(SRWLOCK* l) : lock(l) { AcquireSRWLockExclusive(lock); }
-        ~SrwGuard() { ReleaseSRWLockExclusive(lock); }
-    };
-
-    static SRWLOCK           g_lock = SRWLOCK_INIT;
-    static OverlayState      g_state{};
-    static std::atomic<bool> g_stop{false};
-    static std::atomic<bool> g_running{false};
-    static DWORD             g_threadId = 0;
-    static HANDLE            g_threadHandle = nullptr;
-
-    static void PublishLegacy(bool visible, int sel, bool isChinese) {
-        SrwGuard lock(&g_lock);
-        if (g_state.visible == visible && g_state.rowSel == sel && g_state.isChinese == isChinese) return;
-        g_state.visible = visible;
-        g_state.rowSel = sel;
-        g_state.isChinese = isChinese;
-        ++g_state.seq;
-    }
-
-    static void Hide() {
-        SrwGuard lock(&g_lock);
-        if (!g_state.visible) return;
-        g_state.visible = false;
-        ++g_state.seq;
-    }
-
-    struct EnumGameCtx {
-        DWORD pid;
-        HWND  overlay;
-        HWND  best;
-        LONG  bestArea;
-    };
-
-    static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
-        auto* ctx = reinterpret_cast<EnumGameCtx*>(lParam);
-        if (hwnd == ctx->overlay) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (pid != ctx->pid) return TRUE;
-        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if (ex & WS_EX_TOOLWINDOW) return TRUE;
-        RECT rc{};
-        if (!GetClientRect(hwnd, &rc)) return TRUE;
-        LONG w = rc.right - rc.left;
-        LONG h = rc.bottom - rc.top;
-        if (w < 200 || h < 200) return TRUE;
-        LONG area = w * h;
-        if (area > ctx->bestArea) {
-            ctx->bestArea = area;
-            ctx->best = hwnd;
-        }
-        return TRUE;
-    }
-
-    static HWND FindGameWindow(HWND overlay) {
-        EnumGameCtx ctx{ GetCurrentProcessId(), overlay, nullptr, 0 };
-        EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(&ctx));
-        return ctx.best;
-    }
-
-    static bool IsProcessForeground(HWND gameHwnd) {
-        HWND fg = GetForegroundWindow();
-        if (!fg) return false;
-        if (fg == gameHwnd) return true;
-        DWORD fgPid = 0;
-        GetWindowThreadProcessId(fg, &fgPid);
-        return fgPid == GetCurrentProcessId();
-    }
-
-    static int Utf8ToWide(const char* utf8, wchar_t* out, int cap) {
-        if (!utf8 || !out || cap <= 0) return 0;
-        out[0] = L'\0';
-        int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, cap);
-        return n > 0 ? (n - 1) : 0;
-    }
-
-    static void DrawAlignedText(Gdiplus::Graphics& g,
-                                const Gdiplus::FontFamily& ff,
-                                float x, float y, float w, float h,
-                                const char* utf8,
-                                float fontPx,
-                                const Gdiplus::Color& col,
-                                Gdiplus::StringAlignment hAlign,
-                                bool bold) {
-        wchar_t wbuf[128];
-        if (Utf8ToWide(utf8, wbuf, 128) <= 0) return;
-        Gdiplus::Font font(&ff, fontPx, bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::SolidBrush brush(col);
-        Gdiplus::StringFormat fmt;
-        fmt.SetAlignment(hAlign);
-        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        Gdiplus::RectF layout(x, y, w, h);
-        g.DrawString(wbuf, -1, &font, layout, &fmt, &brush);
-    }
-
-    static void RenderLegacyMode(Gdiplus::Graphics& g, const Gdiplus::FontFamily& ff,
-                                 int sel, int boxW, int boxH, bool isChinese) {
-        const float w = static_cast<float>(boxW);
-        const float h = static_cast<float>(boxH);
-
-        Gdiplus::SolidBrush bg(Gdiplus::Color(238, 10, 10, 10));
-        g.FillRectangle(&bg, 0.0f, 0.0f, w, h);
-
-        const float headerH = h * 0.11f;
-        Gdiplus::SolidBrush hdr(Gdiplus::Color(255, 24, 36, 46));
-        g.FillRectangle(&hdr, 0.0f, 0.0f, w, headerH);
-
-        DrawAlignedText(g, ff, w * 0.05f, 0.0f, w * 0.35f, headerH, "VCPD", h * 0.058f,
-                        Gdiplus::Color(255, 255, 255, 255), Gdiplus::StringAlignmentNear, true);
-        DrawAlignedText(g, ff, w * 0.36f, 0.0f, w * 0.40f, headerH, "REPORT CRIME", h * 0.032f,
-                        Gdiplus::Color(255, 159, 212, 255), Gdiplus::StringAlignmentNear, false);
-        DrawAlignedText(g, ff, w * 0.50f, headerH * 0.55f, w * 0.46f, headerH * 0.40f, "made by FrostFlash", h * 0.022f,
-                        Gdiplus::Color(160, 255, 255, 255), Gdiplus::StringAlignmentFar, false);
-
-        DrawAlignedText(g, ff, w * 0.05f, h * 0.12f, w * 0.90f, h * 0.06f,
-                        isChinese ? "选择您的紧急情况" : "Select Your Emergency", h * 0.032f,
-                        Gdiplus::Color(255, 176, 176, 176), Gdiplus::StringAlignmentNear, false);
-
-        static const char* const kLabelsZh[5] = { "纠纷(1星)", "枪击(2星)", "抢劫(3星)", "骚乱(4星)", "恐怖活动(5星)" };
-        static const char* const kLabelsEn[5] = { "Disturbance (1 Star)", "Shooting (2 Stars)", "Robbery (3 Stars)", "Riot (4 Stars)", "Terrorism (5 Stars)" };
-        const char* const* labels = isChinese ? kLabelsZh : kLabelsEn;
-        const float rowY0 = h * 0.19f;
-        const float rowStep = h * 0.124f;
-        const float rowH = rowStep * 0.84f;
-        for (int i = 0; i < 5; ++i) {
-            const float ry = rowY0 + i * rowStep;
-            const bool isSel = (i == sel);
-            Gdiplus::SolidBrush rb(isSel ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 28, 28, 28));
-            g.FillRectangle(&rb, w * 0.05f, ry, w * 0.90f, rowH);
-            DrawAlignedText(g, ff, w * 0.09f, ry, w * 0.82f, rowH, labels[i], h * 0.038f,
-                            isSel ? Gdiplus::Color(255, 0, 0, 0) : Gdiplus::Color(255, 224, 224, 224),
-                            Gdiplus::StringAlignmentNear, isSel);
-        }
-
-        const float footH = h * 0.10f;
-        Gdiplus::SolidBrush ftr(Gdiplus::Color(255, 20, 20, 20));
-        g.FillRectangle(&ftr, 0.0f, h - footH, w, footH);
-        DrawAlignedText(g, ff, w * 0.06f, h - footH, w * 0.88f, footH,
-                        isChinese ? "A 确定      B 退出" : "A Confirm      B Exit", h * 0.034f,
-                        Gdiplus::Color(255, 159, 212, 255), Gdiplus::StringAlignmentNear, false);
-    }
-
-    static void ThreadMain() {
-        g_threadId = GetCurrentThreadId();
-
-        Gdiplus::GdiplusStartupInput gdipInput;
-        ULONG_PTR gdipToken = 0;
-        if (Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr) != Gdiplus::Ok) {
-            Log("callVCPD [overlay]: GdiplusStartup failed");
-            g_running.store(false, std::memory_order_release);
-            return;
-        }
-
-        HINSTANCE hInst = GetModuleHandleW(nullptr);
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = DefWindowProcW;
-        wc.hInstance = hInst;
-        wc.lpszClassName = kWindowClass;
-        RegisterClassExW(&wc);
-
-        HWND hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            kWindowClass, L"callVCPD", WS_POPUP,
-            0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
-        if (!hwnd) {
-            Log("callVCPD [overlay]: CreateWindowExW failed (err=%lu)", GetLastError());
-            UnregisterClassW(kWindowClass, hInst);
-            Gdiplus::GdiplusShutdown(gdipToken);
-            g_running.store(false, std::memory_order_release);
-            return;
-        }
-        Gdiplus::FontFamily ffYaHei(L"Microsoft YaHei UI");
-        Gdiplus::FontFamily ffSegoe(L"Segoe UI");
-        const Gdiplus::FontFamily* pFamily = ffYaHei.IsAvailable()
-            ? &ffYaHei
-            : (ffSegoe.IsAvailable() ? &ffSegoe : Gdiplus::FontFamily::GenericSansSerif());
-
-        HDC screenDc = GetDC(nullptr);
-        HDC memDc = CreateCompatibleDC(screenDc);
-        ReleaseDC(nullptr, screenDc);
-
-        HBITMAP dib = nullptr;
-        HGDIOBJ oldBmp = nullptr;
-        void* dibBits = nullptr;
-        int dibW = 0, dibH = 0;
-
-        bool shown = false;
-        uint64_t lastSeq = 0;
-        int lastBoxX = -1, lastBoxY = -1, lastBoxW = -1, lastBoxH = -1;
-        HWND cachedGame = nullptr;
-
-        Log("callVCPD [overlay]: layered GDI+ overlay thread started (frame-gen safe)");
-
-        while (!g_stop.load(std::memory_order_acquire)) {
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) {
-                    g_stop.store(true, std::memory_order_release);
-                    break;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if (g_stop.load(std::memory_order_acquire)) break;
-
-            OverlayState snap;
-            {
-                SrwGuard lock(&g_lock);
-                snap = g_state;
-            }
-
-            if (!snap.visible) {
-                if (shown) {
-                    ShowWindow(hwnd, SW_HIDE);
-                    shown = false;
-                }
-                Sleep(35);
-                continue;
-            }
-
-            if (!cachedGame || !IsWindow(cachedGame) || !IsWindowVisible(cachedGame)) {
-                cachedGame = FindGameWindow(hwnd);
-            }
-
-            const bool gameActive = (cachedGame != nullptr && IsWindowVisible(cachedGame) &&
-                                     !IsIconic(cachedGame) && IsProcessForeground(cachedGame));
-
-            if (!gameActive) {
-                if (shown) {
-                    ShowWindow(hwnd, SW_HIDE);
-                    shown = false;
-                }
-                Sleep(35);
-                continue;
-            }
-
-            RECT crc{};
-            GetClientRect(cachedGame, &crc);
-            const int winW = crc.right - crc.left;
-            const int winH = crc.bottom - crc.top;
-            if (winW < 200 || winH < 200) {
-                Sleep(35);
-                continue;
-            }
-            POINT origin{ 0, 0 };
-            ClientToScreen(cachedGame, &origin);
-
-            const int boxX = static_cast<int>(winW * 0.70f);
-            const int boxY = static_cast<int>(winH * 0.44f);
-            const int boxW = static_cast<int>(winW * 0.28f);
-            const int boxH = static_cast<int>(winH * 0.50f);
-
-            if (boxW < 32 || boxH < 32) {
-                Sleep(20);
-                continue;
-            }
-
-            const int screenX = origin.x + boxX;
-            const int screenY = origin.y + boxY;
-
-            if (shown && snap.seq == lastSeq &&
-                screenX == lastBoxX && screenY == lastBoxY &&
-                boxW == lastBoxW && boxH == lastBoxH) {
-                Sleep(15);
-                continue;
-            }
-
-            if (boxW != dibW || boxH != dibH || !dib) {
-                if (oldBmp) { SelectObject(memDc, oldBmp); oldBmp = nullptr; }
-                if (dib) { DeleteObject(dib); dib = nullptr; dibBits = nullptr; }
-                BITMAPINFO bmi{};
-                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth = boxW;
-                bmi.bmiHeader.biHeight = -boxH; // top-down DIB
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
-                dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-                if (!dib || !dibBits) {
-                    Sleep(35);
-                    continue;
-                }
-                oldBmp = SelectObject(memDc, dib);
-                dibW = boxW;
-                dibH = boxH;
-            }
-
-            std::memset(dibBits, 0, static_cast<size_t>(dibW) * static_cast<size_t>(dibH) * 4u);
-
-            {
-                Gdiplus::Bitmap bmp(dibW, dibH, dibW * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(dibBits));
-                Gdiplus::Graphics g(&bmp);
-                g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-
-                RenderLegacyMode(g, *pFamily, snap.rowSel, boxW, boxH, snap.isChinese);
-            }
-
-            POINT dstPt{ screenX, screenY };
-            SIZE  dstSz{ boxW, boxH };
-            POINT srcPt{ 0, 0 };
-            BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-            UpdateLayeredWindow(hwnd, nullptr, &dstPt, &dstSz, memDc, &srcPt, 0, &blend, ULW_ALPHA);
-
-            if (!shown) {
-                SetWindowPos(hwnd, HWND_TOPMOST, screenX, screenY, boxW, boxH,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                shown = true;
-            }
-
-            lastSeq = snap.seq;
-            lastBoxX = screenX;
-            lastBoxY = screenY;
-            lastBoxW = boxW;
-            lastBoxH = boxH;
-
-            Sleep(15);
-        }
-
-        if (oldBmp && memDc) SelectObject(memDc, oldBmp);
-        if (dib) DeleteObject(dib);
-        if (memDc) DeleteDC(memDc);
-        DestroyWindow(hwnd);
-        UnregisterClassW(kWindowClass, hInst);
-        Gdiplus::GdiplusShutdown(gdipToken);
-        g_running.store(false, std::memory_order_release);
-    }
-
-    static DWORD WINAPI ThreadProc(LPVOID) {
-        ThreadMain();
-        return 0;
-    }
-
-    static void Start() {
-        bool expected = false;
-        if (!g_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
-        g_stop.store(false, std::memory_order_release);
-        g_threadHandle = CreateThread(nullptr, 0, ThreadProc, nullptr, 0, &g_threadId);
-        if (!g_threadHandle) {
-            g_threadId = 0;
-            g_running.store(false, std::memory_order_release);
-            Log("callVCPD [overlay]: CreateThread failed (err=%lu)", GetLastError());
-        }
-    }
-
-    static void Stop() {
-        if (!g_running.load(std::memory_order_acquire) && !g_threadHandle) return;
-        g_stop.store(true, std::memory_order_release);
-        if (g_threadId != 0) {
-            PostThreadMessageW(g_threadId, WM_QUIT, 0, 0);
-        }
-        if (g_threadHandle) {
-            WaitForSingleObject(g_threadHandle, 3000);
-            CloseHandle(g_threadHandle);
-            g_threadHandle = nullptr;
-        }
-        g_threadId = 0;
-        g_running.store(false, std::memory_order_release);
-    }
-}
-
-// ============================================================================
-// VISE Independent 3D-Phone RenderTarget VCPD App (GTA VI 1.0.2.1)
-// Uses non-clone phone_app_add (zero conflict with Settings-clone apps like Ober)
-// and renders a crisp white-theme GDI+ UI directly onto the held 3D phone RT.
+// VISE Independent 3D-Phone RenderTarget 911 App (App Mode Only)
 // ============================================================================
 namespace vphone {
     using GetGameUiApiFn = int (VISE_CALL*)(void* out_api, uint32_t api_size);
 
-    static constexpr int      SCREEN_W           = 690;
-    static constexpr int      SCREEN_H           = 1206;
-    static constexpr int      RT_WARM_FRAMES     = 3;
-    static constexpr uint32_t OVERLAY_TOKEN      = 0x56435044u; // 'VCPD'
-    static constexpr ULONGLONG SPLASH_HOLD_MS    = 850;
-    static constexpr ULONGLONG SPLASH_FADE_MS    = 250;
-    static constexpr ULONGLONG SPLASH_TOTAL_MS   = SPLASH_HOLD_MS + SPLASH_FADE_MS;
+    static constexpr int       SCREEN_W        = 690;
+    static constexpr int       SCREEN_H        = 1206;
+    static constexpr int       RT_WARM_FRAMES  = 3;
+    static constexpr uint32_t  OVERLAY_TOKEN   = 0x56435044u; // 'VCPD'
+    static constexpr ULONGLONG SPLASH_HOLD_MS  = 850;
+    static constexpr ULONGLONG SPLASH_FADE_MS  = 250;
+    static constexpr ULONGLONG SPLASH_TOTAL_MS = SPLASH_HOLD_MS + SPLASH_FADE_MS;
 
-    // Verified GTA VI 1.0.2.1 native hashes for 3D phone entity RenderTarget
     static constexpr uint64_t N_GET_MOBILE_PHONE_MODEL = 0xC9C4698B309482AEULL;
     static constexpr uint64_t N_GET_ATTACHED_RIGHT     = 0x562E4C2A72A20A2FULL;
     static constexpr uint64_t N_GET_ATTACHED_LEFT      = 0xECDA45FE2912BC38ULL;
@@ -2163,42 +3355,21 @@ namespace vphone {
     static constexpr uint32_t    kSplashTexHash = Joaat("vcpd_splash_rt");
     static constexpr uint32_t    kMainTexHash   = Joaat("vcpd_main_rt");
 
-    // Brand blue matching VODKA\plugins\callVCPD_icon.png (RGB 12, 64, 229)
     static constexpr uint8_t BRAND_R = 12;
     static constexpr uint8_t BRAND_G = 64;
     static constexpr uint8_t BRAND_B = 229;
 
-    static constexpr const wchar_t* kLevelLabelsW[5] = {
-        L"普通斗殴(1级)",
-        L"持械斗殴(2级)",
-        L"枪击案件(3级)",
-        L"群体暴乱(4级)",
-        L"重大恐袭(5级)",
-    };
+    static uint8_t g_brandRedR = 229;
+    static uint8_t g_brandRedG = 27;
+    static uint8_t g_brandRedB = 37;
 
-    static constexpr const wchar_t* kLevelLabelsW_En[5] = {
-        L"Brawl (Lv.1)",
-        L"Armed Fight (Lv.2)",
-        L"Shooting (Lv.3)",
-        L"Riot (Lv.4)",
-        L"Terrorism (Lv.5)",
+    struct RawIconBuf {
+        uint8_t rgba[256 * 256 * 4] = {};
+        int     w = 0;
+        int     h = 0;
+        bool    loaded = false;
     };
-
-    static constexpr const wchar_t* kLevelShortW[5] = {
-        L"1级 · 普通斗殴",
-        L"2级 · 持械斗殴",
-        L"3级 · 枪击案件",
-        L"4级 · 群体暴乱",
-        L"5级 · 重大恐袭",
-    };
-
-    static constexpr const wchar_t* kLevelShortW_En[5] = {
-        L"Lv.1 · Brawl",
-        L"Lv.2 · Armed Fight",
-        L"Lv.3 · Shooting",
-        L"Lv.4 · Riot",
-        L"Lv.5 · Terrorism",
-    };
+    static RawIconBuf g_svcIcons[3];
 
     static constexpr uint32_t kPhoneNavControls[] = {
         Joaat("INPUT_FRONTEND_NAV_UP"),
@@ -2225,26 +3396,34 @@ namespace vphone {
         Joaat("INPUT_CELLPHONE_CANCEL"),
         Joaat("INPUT_CELLPHONE_SCROLL_FORWARD"),
         Joaat("INPUT_CELLPHONE_SCROLL_BACKWARD"),
+        Joaat("INPUT_JUMP"),
+        Joaat("INPUT_VEH_HANDBRAKE"),
+        Joaat("INPUT_DUCK"),
+        Joaat("INPUT_VEH_DUCK"),
+        Joaat("INPUT_SPRINT"),
     };
 
     static constexpr uint32_t kPhoneCancelControls[] = {
         Joaat("INPUT_FRONTEND_CANCEL"),
         Joaat("INPUT_GAME_MENU_CANCEL"),
         Joaat("INPUT_CELLPHONE_CANCEL"),
+        Joaat("INPUT_DUCK"),
+        Joaat("INPUT_VEH_DUCK"),
+        Joaat("INPUT_JUMP"),
     };
 
     static vise_gameui_api_v1 g_ui{};
     static bool      g_uiBound          = false;
     static bool      g_uiWarned         = false;
     static bool      g_tileWarned       = false;
-    static bool      g_contactWarned    = false;
+    static bool      g_iconWarned       = false;
     static bool      g_iconAttempted    = false;
     static uint64_t  g_iconKey          = 0;
     static uint32_t  g_tileId           = 0;
-    static uint32_t  g_contactId        = 0;
+    static int       g_tileLang         = -1;
     static ULONGLONG g_nextBindTryMs    = 0;
+    static ULONGLONG g_nextIconTryMs    = 0;
     static ULONGLONG g_nextTileTryMs    = 0;
-    static ULONGLONG g_nextContactTryMs = 0;
 
     static uint8_t   g_iconRgba[256 * 256 * 4] = {};
     static int       g_iconW            = 0;
@@ -2260,38 +3439,34 @@ namespace vphone {
     static uint64_t  g_splashTexKey     = 0;
     static uint64_t  g_mainTexKey       = 0;
     static bool      g_splashBuilt      = false;
-    static int       g_splashLang       = -1; // 0 = en, 1 = zh
 
-    // 3D Phone RenderTarget state
     static int32_t   g_rtId             = -1;
     static int32_t   g_rtWas            = -1;
     static EntityRef g_rtPhone          = {0, 0};
     static bool      g_rtLinked         = false;
     static int       g_rtDrawnFrames    = 0;
 
-    // App state
     static bool      g_screenUp         = false;
     static bool      g_overlayClaimed   = false;
     static ULONGLONG g_screenAtMs       = 0;
     static ULONGLONG g_cancelGraceUntil = 0;
-    static ULONGLONG g_lastDispatchMs   = 0;
-    static int       g_level            = 2; // 1..5
-    static int       g_reportedLevel    = 0; // 0 = none, 1..5 = last reported
-    static int       g_focusRow         = 0; // 0 = level, 1 = report/cancel, 2 = radio
-    static int       g_scannerOverride  = 0; // 0 = 自动, 1 = 开, -1 = 关
+    static bool      g_waitCancelKeyUp  = false;
+    static ULONGLONG g_cancelHardLimitMs = 0;
+    static ULONGLONG g_lastClosedMs     = 0;
+    static ULONGLONG g_desyncLoggedMs   = 0;
+    static ULONGLONG g_tileMissingSinceMs = 0;
+    static bool      g_tileMissingLogged = false;
+    static ULONGLONG g_lastOkMs         = 0;
+    static int       g_focusRow         = 0;
 
-    // Dirty tracking for main screen re-rasterization
     static int       g_drawnFocusRow    = -1;
-    static int       g_drawnLang        = -1; // 0 = en, 1 = zh
-    static int       g_drawnLevel       = -1;
-    static int       g_drawnReported    = -1;
-    static int       g_drawnRadio       = 99;
+    static int       g_drawnLang        = -1;
+    static int       g_drawnBtnState[3] = {-1, -1, -1};
 
     #define VPHONE_HAS(field) (vphone::g_ui.field != nullptr && vphone::g_ui.size >= offsetof(vise_gameui_api_v1, field) + sizeof(vphone::g_ui.field))
 
     static void EnsureGdipAndLut() {
         if (!g_gammaReady) {
-            // Phone display decodes RT linearly; sRGB->linear LUT capped at 232 avoids HDR white blowout.
             for (int i = 0; i < 256; ++i) {
                 double n = static_cast<double>(i) / 255.0;
                 double lin = std::pow(n, 2.2) * 232.0;
@@ -2313,35 +3488,8 @@ namespace vphone {
     static void ClearPendingNav() {
         g_phone_up_req.store(false, std::memory_order_release);
         g_phone_down_req.store(false, std::memory_order_release);
-        g_phone_left_req.store(false, std::memory_order_release);
-        g_phone_right_req.store(false, std::memory_order_release);
         g_phone_ok_req.store(false, std::memory_order_release);
         g_phone_back_req.store(false, std::memory_order_release);
-    }
-
-    static int CountActiveVirtualAnchors() {
-        int n = 0;
-        for (int i = 0; i < MAX_ANCHORS; ++i) {
-            if (g_anchors[i].ref.Valid()) ++n;
-        }
-        return n;
-    }
-
-    static int GetActiveReportedStars() {
-        if (g_cfg.dispatch_mode == 1) {
-            if (CountActiveVirtualAnchors() <= 0) {
-                g_reportedLevel = 0;
-                return 0;
-            }
-            return (g_reportedLevel >= 1 && g_reportedLevel <= 5) ? g_reportedLevel : g_level;
-        }
-        EntityRef p = GetPlayerPed();
-        int wl = p.Valid() ? GetPedWantedLevel(p) : 0;
-        if (wl <= 0) {
-            g_reportedLevel = 0;
-            return 0;
-        }
-        return wl > 5 ? 5 : wl;
     }
 
     static void DisableControlsList(const uint32_t* ctrls, size_t count) {
@@ -2474,7 +3622,6 @@ namespace vphone {
         return true;
     }
 
-    // GDI+ vector drawing helpers
     static void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
         const float maxR = (w < h ? w : h) * 0.5f;
         if (r > maxR) r = maxR;
@@ -2505,20 +3652,6 @@ namespace vphone {
         g.DrawPath(&pen, &path);
     }
 
-    static void DrawChevron(Gdiplus::Graphics& g, float cx, float cy, float size, bool pointLeft, const Gdiplus::Color& col, float strokeW) {
-        const float dir = pointLeft ? -1.0f : 1.0f;
-        Gdiplus::PointF pts[3] = {
-            Gdiplus::PointF(cx - dir * size * 0.35f, cy - size * 0.55f),
-            Gdiplus::PointF(cx + dir * size * 0.35f, cy),
-            Gdiplus::PointF(cx - dir * size * 0.35f, cy + size * 0.55f),
-        };
-        Gdiplus::Pen pen(col, strokeW);
-        pen.SetStartCap(Gdiplus::LineCapRound);
-        pen.SetEndCap(Gdiplus::LineCapRound);
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
-        g.DrawLines(&pen, pts, 3);
-    }
-
     static bool UploadBitmapToVise(Gdiplus::Bitmap& bmp, const char* texName, uint64_t* outKey) {
         if (!g_uiBound || !VPHONE_HAS(picture_rgba) || !outKey) return false;
         Gdiplus::Rect rc(0, 0, SCREEN_W, SCREEN_H);
@@ -2531,7 +3664,6 @@ namespace vphone {
             const uint8_t* row = srcBase + y * bd.Stride;
             uint8_t* dst = g_canvasRgba + y * SCREEN_W * 4;
             for (int x = 0; x < SCREEN_W; ++x) {
-                // PixelFormat32bppARGB in memory: B, G, R, A -> linear RGBA
                 dst[x * 4 + 0] = g_srgbToLinear[row[x * 4 + 2]];
                 dst[x * 4 + 1] = g_srgbToLinear[row[x * 4 + 1]];
                 dst[x * 4 + 2] = g_srgbToLinear[row[x * 4 + 0]];
@@ -2549,10 +3681,139 @@ namespace vphone {
         return false;
     }
 
+    static void DrawRawRgbaIcon(Gdiplus::Graphics& g, const uint8_t* rgba, int iw, int ih,
+                                float dx, float dy, float dw, float dh) {
+        if (!rgba || iw <= 0 || ih <= 0) return;
+        Gdiplus::Bitmap iconBmp(iw, ih, PixelFormat32bppARGB);
+        Gdiplus::Rect irc(0, 0, iw, ih);
+        Gdiplus::BitmapData ibd{};
+        if (iconBmp.LockBits(&irc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &ibd) == Gdiplus::Ok) {
+            uint8_t* dstBase = static_cast<uint8_t*>(ibd.Scan0);
+            for (int y = 0; y < ih; ++y) {
+                uint8_t* row = dstBase + y * ibd.Stride;
+                const uint8_t* src = rgba + y * iw * 4;
+                for (int x = 0; x < iw; ++x) {
+                    row[x * 4 + 0] = src[x * 4 + 2];
+                    row[x * 4 + 1] = src[x * 4 + 1];
+                    row[x * 4 + 2] = src[x * 4 + 0];
+                    row[x * 4 + 3] = src[x * 4 + 3];
+                }
+            }
+            iconBmp.UnlockBits(&ibd);
+            g.DrawImage(&iconBmp, dx, dy, dw, dh);
+        }
+    }
+
+    static void DrawVectorPoliceShield(Gdiplus::Graphics& g, float cx, float cy, float size) {
+        const float hs = size * 0.5f;
+        Gdiplus::GraphicsPath path;
+        path.AddLine(cx, cy - hs * 0.96f, cx + hs * 0.80f, cy - hs * 0.64f);
+        path.AddLine(cx + hs * 0.80f, cy - hs * 0.64f, cx + hs * 0.72f, cy + hs * 0.08f);
+        path.AddBezier(cx + hs * 0.72f, cy + hs * 0.08f,
+                       cx + hs * 0.58f, cy + hs * 0.62f,
+                       cx + hs * 0.24f, cy + hs * 0.86f,
+                       cx, cy + hs * 0.98f);
+        path.AddBezier(cx, cy + hs * 0.98f,
+                       cx - hs * 0.24f, cy + hs * 0.86f,
+                       cx - hs * 0.58f, cy + hs * 0.62f,
+                       cx - hs * 0.72f, cy + hs * 0.08f);
+        path.AddLine(cx - hs * 0.72f, cy + hs * 0.08f, cx - hs * 0.80f, cy - hs * 0.64f);
+        path.CloseFigure();
+        Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+        g.FillPath(&white, &path);
+
+        Gdiplus::PointF star[10];
+        const float rOut = hs * 0.36f;
+        const float rIn = hs * 0.15f;
+        for (int i = 0; i < 10; ++i) {
+            float a = (-90.0f + i * 36.0f) * 0.0174532925f;
+            float r = (i % 2 == 0) ? rOut : rIn;
+            star[i] = Gdiplus::PointF(cx + std::cos(a) * r, cy + hs * 0.02f + std::sin(a) * r);
+        }
+        Gdiplus::SolidBrush accent(Gdiplus::Color(255, BRAND_R, BRAND_G, BRAND_B));
+        g.FillPolygon(&accent, star, 10);
+    }
+
+    static void DrawVectorFireFlame(Gdiplus::Graphics& g, float cx, float cy, float size) {
+        const float hs = size * 0.5f;
+        Gdiplus::GraphicsPath outer;
+        outer.AddBezier(cx + hs * 0.04f, cy - hs * 0.96f,
+                        cx + hs * 0.52f, cy - hs * 0.42f,
+                        cx + hs * 0.78f, cy + hs * 0.02f,
+                        cx + hs * 0.66f, cy + hs * 0.46f);
+        outer.AddBezier(cx + hs * 0.66f, cy + hs * 0.46f,
+                        cx + hs * 0.54f, cy + hs * 0.88f,
+                        cx + hs * 0.22f, cy + hs * 0.96f,
+                        cx, cy + hs * 0.96f);
+        outer.AddBezier(cx, cy + hs * 0.96f,
+                        cx - hs * 0.26f, cy + hs * 0.96f,
+                        cx - hs * 0.60f, cy + hs * 0.84f,
+                        cx - hs * 0.68f, cy + hs * 0.40f);
+        outer.AddBezier(cx - hs * 0.68f, cy + hs * 0.40f,
+                        cx - hs * 0.74f, cy + hs * 0.06f,
+                        cx - hs * 0.48f, cy - hs * 0.26f,
+                        cx - hs * 0.34f, cy - hs * 0.38f);
+        outer.AddBezier(cx - hs * 0.34f, cy - hs * 0.38f,
+                        cx - hs * 0.30f, cy - hs * 0.14f,
+                        cx - hs * 0.16f, cy - hs * 0.12f,
+                        cx - hs * 0.12f, cy - hs * 0.32f);
+        outer.AddBezier(cx - hs * 0.12f, cy - hs * 0.32f,
+                        cx - hs * 0.08f, cy - hs * 0.58f,
+                        cx - hs * 0.04f, cy - hs * 0.80f,
+                        cx + hs * 0.04f, cy - hs * 0.96f);
+        outer.CloseFigure();
+        Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+        g.FillPath(&white, &outer);
+
+        Gdiplus::GraphicsPath inner;
+        inner.AddBezier(cx, cy + hs * 0.16f,
+                        cx + hs * 0.30f, cy + hs * 0.40f,
+                        cx + hs * 0.28f, cy + hs * 0.80f,
+                        cx, cy + hs * 0.86f);
+        inner.AddBezier(cx, cy + hs * 0.86f,
+                        cx - hs * 0.28f, cy + hs * 0.80f,
+                        cx - hs * 0.30f, cy + hs * 0.40f,
+                        cx, cy + hs * 0.16f);
+        inner.CloseFigure();
+        Gdiplus::SolidBrush accent(Gdiplus::Color(255, g_brandRedR, g_brandRedG, g_brandRedB));
+        g.FillPath(&accent, &inner);
+    }
+
+    static void DrawVectorMedicalCross(Gdiplus::Graphics& g, float cx, float cy, float size) {
+        const float arm = size * 0.86f;
+        const float thick = size * 0.30f;
+        Gdiplus::Color white(255, 255, 255, 255);
+        FillRoundedRect(g, cx - thick * 0.5f, cy - arm * 0.5f, thick, arm, 8.0f, white);
+        FillRoundedRect(g, cx - arm * 0.5f, cy - thick * 0.5f, arm, thick, 8.0f, white);
+    }
+
     static void BuildSplashTexture() {
-        const bool isZh = IsUiChinese();
-        const int wantLang = isZh ? 1 : 0;
-        if ((g_splashBuilt && g_splashLang == wantLang) || !g_uiBound || !VPHONE_HAS(picture_rgba)) return;
+        if (g_splashBuilt || !g_uiBound || !VPHONE_HAS(picture_rgba)) return;
+        EnsureGdipAndLut();
+        if (!g_gdipStarted) return;
+
+        Gdiplus::Bitmap bmp(SCREEN_W, SCREEN_H, PixelFormat32bppARGB);
+        if (bmp.GetLastStatus() != Gdiplus::Ok) return;
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+
+        g.Clear(Gdiplus::Color(255, g_brandRedR, g_brandRedG, g_brandRedB));
+
+        const float logoSize = 280.0f;
+        const float logoX = (static_cast<float>(SCREEN_W) - logoSize) * 0.5f;
+        const float logoY = (static_cast<float>(SCREEN_H) - logoSize) * 0.5f;
+        if (g_iconHasPixels && g_iconW > 0 && g_iconH > 0) {
+            DrawRawRgbaIcon(g, g_iconRgba, g_iconW, g_iconH, logoX, logoY, logoSize, logoSize);
+        }
+
+        if (UploadBitmapToVise(bmp, kSplashTexName, &g_splashTexKey)) {
+            g_splashBuilt = true;
+        }
+    }
+
+    static void BuildMainTexture(int focusRow, const int btnState[3], bool isZh) {
+        if (!g_uiBound || !VPHONE_HAS(picture_rgba)) return;
         EnsureGdipAndLut();
         if (!g_gdipStarted) return;
 
@@ -2563,261 +3824,122 @@ namespace vphone {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
 
-        // Clean white background
-        g.Clear(Gdiplus::Color(255, 250, 252, 255));
-
-        const Gdiplus::Color brandBlue(255, BRAND_R, BRAND_G, BRAND_B);
-
-        // Upper-center VCPD Logo (using loaded callVCPD_icon.png)
-        const float logoSize = 236.0f;
-        const float logoX = (static_cast<float>(SCREEN_W) - logoSize) * 0.5f;
-        const float logoY = 300.0f;
-        if (g_iconHasPixels && g_iconW > 0 && g_iconH > 0) {
-            Gdiplus::Bitmap iconBmp(g_iconW, g_iconH, PixelFormat32bppARGB);
-            Gdiplus::Rect irc(0, 0, g_iconW, g_iconH);
-            Gdiplus::BitmapData ibd{};
-            if (iconBmp.LockBits(&irc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &ibd) == Gdiplus::Ok) {
-                uint8_t* dstBase = static_cast<uint8_t*>(ibd.Scan0);
-                for (int y = 0; y < g_iconH; ++y) {
-                    uint8_t* row = dstBase + y * ibd.Stride;
-                    const uint8_t* src = g_iconRgba + y * g_iconW * 4;
-                    for (int x = 0; x < g_iconW; ++x) {
-                        row[x * 4 + 0] = src[x * 4 + 2];
-                        row[x * 4 + 1] = src[x * 4 + 1];
-                        row[x * 4 + 2] = src[x * 4 + 0];
-                        row[x * 4 + 3] = src[x * 4 + 3];
-                    }
-                }
-                iconBmp.UnlockBits(&ibd);
-                Gdiplus::GraphicsPath clipPath;
-                AddRoundedRectPath(clipPath, logoX, logoY, logoSize, logoSize, 46.0f);
-                Gdiplus::GraphicsState st = g.Save();
-                g.SetClip(&clipPath);
-                g.DrawImage(&iconBmp, logoX, logoY, logoSize, logoSize);
-                g.Restore(st);
-            }
-        } else {
-            FillRoundedRect(g, logoX, logoY, logoSize, logoSize, 46.0f, brandBlue);
-        }
-
-        // Brand title "VCPD" and subtitle in icon blue
-        Gdiplus::FontFamily ffYaHei(L"Microsoft YaHei UI");
-        Gdiplus::FontFamily ffSegoe(L"Segoe UI");
-        const Gdiplus::FontFamily* pFam = isZh
-            ? (ffYaHei.IsAvailable() ? &ffYaHei : (ffSegoe.IsAvailable() ? &ffSegoe : Gdiplus::FontFamily::GenericSansSerif()))
-            : (ffSegoe.IsAvailable() ? &ffSegoe : (ffYaHei.IsAvailable() ? &ffYaHei : Gdiplus::FontFamily::GenericSansSerif()));
-        Gdiplus::Font titleFont(pFam, 82.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font subFont(pFam, 40.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::SolidBrush blueBrush(brandBlue);
-        Gdiplus::StringFormat centerFmt;
-        centerFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-        centerFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-        g.DrawString(L"VCPD", -1, &titleFont, Gdiplus::RectF(0.0f, 580.0f, static_cast<float>(SCREEN_W), 104.0f), &centerFmt, &blueBrush);
-        g.DrawString(isZh ? L"警务平台" : L"Police Portal", -1, &subFont, Gdiplus::RectF(0.0f, 692.0f, static_cast<float>(SCREEN_W), 62.0f), &centerFmt, &blueBrush);
-
-        if (UploadBitmapToVise(bmp, kSplashTexName, &g_splashTexKey)) {
-            g_splashBuilt = true;
-            g_splashLang  = isZh ? 1 : 0;
-        }
-    }
-
-    static void BuildMainTexture(int focusRow, int level, int reportedStars, int radioOv, bool isZh) {
-        if (!g_uiBound || !VPHONE_HAS(picture_rgba)) return;
-        EnsureGdipAndLut();
-        if (!g_gdipStarted) return;
-
-        Gdiplus::Bitmap bmp(SCREEN_W, SCREEN_H, PixelFormat32bppARGB);
-        if (bmp.GetLastStatus() != Gdiplus::Ok) return;
-        Gdiplus::Graphics g(&bmp);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-
-        // Palette
-        const Gdiplus::Color colBg(255, 250, 252, 255);
-        const Gdiplus::Color colCardBg(255, 236, 241, 249);
-        const Gdiplus::Color colCardBorder(255, 206, 217, 235);
-        const Gdiplus::Color colBrandBlue(255, BRAND_R, BRAND_G, BRAND_B);
-        const Gdiplus::Color colFocusRing(255, 8, 46, 178);
-        const Gdiplus::Color colSoftBlue(255, 224, 234, 255);
-        const Gdiplus::Color colWhite(255, 255, 255, 255);
-        const Gdiplus::Color colBlack(255, 20, 24, 34);
-        const Gdiplus::Color colGrayLabel(255, 114, 124, 142);
-        const Gdiplus::Color colRedBtn(255, 217, 42, 42);
-        const Gdiplus::Color colRedRing(255, 165, 22, 22);
+        const Gdiplus::Color colBg(255, 255, 255, 255);
+        const Gdiplus::Color colRed(255, g_brandRedR, g_brandRedG, g_brandRedB);
+        const Gdiplus::Color colBlue(255, BRAND_R, BRAND_G, BRAND_B);
+        const Gdiplus::Color colGreen(255, 22, 163, 74);
         const Gdiplus::Color colGrayBtn(255, 134, 142, 156);
-        const Gdiplus::Color colGrayRing(255, 86, 94, 108);
-        const Gdiplus::Color colCellBg(255, 239, 243, 250);
-        const Gdiplus::Color colCellBorder(255, 204, 214, 232);
+        const Gdiplus::Color colGrayHint(255, 114, 124, 142);
+        const Gdiplus::Color colWhite(255, 255, 255, 255);
+        const Gdiplus::Color colSubWhite(255, 232, 236, 244);
+
+        const Gdiplus::Color btnFills[3] = { colBlue, colRed, colGreen };
+        const Gdiplus::Color focusRings[3] = {
+            Gdiplus::Color(255, 8, 46, 178),
+            Gdiplus::Color(255, 153, 20, 20),
+            Gdiplus::Color(255, 15, 118, 52),
+        };
+        const Gdiplus::Color grayRing(255, 72, 80, 94);
 
         g.Clear(colBg);
 
         Gdiplus::FontFamily ffYaHei(L"Microsoft YaHei UI");
         Gdiplus::FontFamily ffSegoe(L"Segoe UI");
-        Gdiplus::FontFamily ffSym(L"Segoe UI Symbol");
         const Gdiplus::FontFamily* pFam = isZh
             ? (ffYaHei.IsAvailable() ? &ffYaHei : (ffSegoe.IsAvailable() ? &ffSegoe : Gdiplus::FontFamily::GenericSansSerif()))
             : (ffSegoe.IsAvailable() ? &ffSegoe : (ffYaHei.IsAvailable() ? &ffYaHei : Gdiplus::FontFamily::GenericSansSerif()));
-        const Gdiplus::FontFamily* pStarFam = ffSym.IsAvailable()
-            ? &ffSym
-            : (ffYaHei.IsAvailable() ? &ffYaHei : pFam);
 
-        Gdiplus::Font smallGrayFont(pFam, 29.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font titleFont(pFam, isZh ? 42.0f : 38.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font btnLabelFont(pFam, 48.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font activeMainFont(pFam, isZh ? 40.0f : 34.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font activeSubFont(pFam, isZh ? 26.0f : 24.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font noEmergFont(pFam, isZh ? 42.0f : 36.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font footerHintFont(pFam, isZh ? 24.0f : 22.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font statusNoneFont(pFam, isZh ? 48.0f : 44.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font statusStarsFont(pStarFam, 74.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font statusSubFont(pFam, 34.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font levelFont(pFam, isZh ? 36.0f : 31.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font btnFont(pFam, 40.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font radioFont(pFam, isZh ? 34.0f : 32.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
         Gdiplus::StringFormat centerFmt;
         centerFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
         centerFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        Gdiplus::StringFormat leftTopFmt;
-        leftTopFmt.SetAlignment(Gdiplus::StringAlignmentNear);
-        leftTopFmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
 
-        const float padX = 36.0f;
-        const float fullW = static_cast<float>(SCREEN_W) - padX * 2.0f; // 618
-
-        // --------------------------------------------------------------------
-        // 1. Top Status Card (~half of screen height, non-selectable)
-        // --------------------------------------------------------------------
-        const float cardY = 48.0f;
-        const float cardH = 548.0f;
-        FillRoundedRect(g, padX, cardY, fullW, cardH, 34.0f, colCardBg);
-        StrokeRoundedRect(g, padX, cardY, fullW, cardH, 34.0f, colCardBorder, 2.5f);
-
-        Gdiplus::SolidBrush grayBrush(colGrayLabel);
-        Gdiplus::SolidBrush blueBrush(colBrandBlue);
+        Gdiplus::SolidBrush redBrush(colRed);
         Gdiplus::SolidBrush whiteBrush(colWhite);
-        Gdiplus::SolidBrush blackBrush(colBlack);
+        Gdiplus::SolidBrush subWhiteBrush(colSubWhite);
+        Gdiplus::SolidBrush grayHintBrush(colGrayHint);
 
-        g.DrawString(isZh ? L"当前已上报警情:" : L"Active Report:", -1, &smallGrayFont,
-                     Gdiplus::RectF(padX + 30.0f, cardY + 28.0f, fullW - 60.0f, 48.0f),
-                     &leftTopFmt, &grayBrush);
-
-        if (reportedStars <= 0) {
-            g.DrawString(isZh ? L"暂无已上报警情" : L"No Active Report", -1, &statusNoneFont,
-                         Gdiplus::RectF(padX + 20.0f, cardY + 220.0f, fullW - 40.0f, 120.0f),
-                         &centerFmt, &blueBrush);
-        } else {
-            const int s = (reportedStars > 5) ? 5 : reportedStars;
-            wchar_t starText[16] = {};
-            for (int i = 0; i < s; ++i) starText[i] = L'★';
-            starText[s] = L'\0';
-            g.DrawString(starText, -1, &statusStarsFont,
-                         Gdiplus::RectF(padX + 20.0f, cardY + 204.0f, fullW - 40.0f, 110.0f),
-                         &centerFmt, &blueBrush);
-            g.DrawString(isZh ? kLevelShortW[s - 1] : kLevelShortW_En[s - 1], -1, &statusSubFont,
-                         Gdiplus::RectF(padX + 20.0f, cardY + 324.0f, fullW - 40.0f, 56.0f),
-                         &centerFmt, &blueBrush);
-        }
-
-        // --------------------------------------------------------------------
-        // 2. Row 0: Level Selector (3 cells, ~1 : 4 : 1)
-        // --------------------------------------------------------------------
-        const float rowH = 136.0f;
-        const float rowGap = 28.0f;
-        const float row0Y = cardY + cardH + 34.0f; // 630
-        const float cellGap = 14.0f;
-        const float sideW = 98.0f;
-        const float midW = fullW - sideW * 2.0f - cellGap * 2.0f; // 394 -> 98:394:98 (~1:4:1)
-        const float leftX = padX;
-        const float midX  = leftX + sideW + cellGap;
-        const float rightX = midX + midW + cellGap;
-        const bool row0Sel = (focusRow == 0);
-
-        const Gdiplus::Color arrowCellFill = row0Sel ? colSoftBlue : colCellBg;
-        const Gdiplus::Color arrowCol      = row0Sel ? colBrandBlue : colGrayLabel;
-        const Gdiplus::Color cellStroke    = row0Sel ? colBrandBlue : colCellBorder;
-        const float cellStrokeW            = row0Sel ? 5.0f : 2.5f;
-
-        FillRoundedRect(g, leftX, row0Y, sideW, rowH, 24.0f, arrowCellFill);
-        StrokeRoundedRect(g, leftX, row0Y, sideW, rowH, 24.0f, cellStroke, cellStrokeW);
-        DrawChevron(g, leftX + sideW * 0.5f, row0Y + rowH * 0.5f, 34.0f, true, arrowCol, 6.0f);
-
-        FillRoundedRect(g, midX, row0Y, midW, rowH, 24.0f, colWhite);
-        StrokeRoundedRect(g, midX, row0Y, midW, rowH, 24.0f, cellStroke, cellStrokeW);
-        const int lvlIdx = (level >= 1 && level <= 5) ? (level - 1) : 1;
-        g.DrawString(isZh ? kLevelLabelsW[lvlIdx] : kLevelLabelsW_En[lvlIdx], -1, &levelFont,
-                     Gdiplus::RectF(midX + 10.0f, row0Y, midW - 20.0f, rowH),
-                     &centerFmt, &blackBrush);
-
-        FillRoundedRect(g, rightX, row0Y, sideW, rowH, 24.0f, arrowCellFill);
-        StrokeRoundedRect(g, rightX, row0Y, sideW, rowH, 24.0f, cellStroke, cellStrokeW);
-        DrawChevron(g, rightX + sideW * 0.5f, row0Y + rowH * 0.5f, 34.0f, false, arrowCol, 6.0f);
-
-        // --------------------------------------------------------------------
-        // 3. Row 1: Report / Cancel Action Button (full width)
-        // --------------------------------------------------------------------
-        const float row1Y = row0Y + rowH + rowGap; // 820
-        const bool hasActive = (reportedStars > 0);
-        const bool row1Sel   = (focusRow == 1);
-        const Gdiplus::Color row1Fill = hasActive ? colRedBtn : colBrandBlue;
-        FillRoundedRect(g, padX, row1Y, fullW, rowH, 26.0f, row1Fill);
-        if (row1Sel) {
-            StrokeRoundedRect(g, padX - 6.0f, row1Y - 6.0f, fullW + 12.0f, rowH + 12.0f, 32.0f,
-                              hasActive ? colRedRing : colFocusRing, 5.5f);
-        }
-        g.DrawString(isZh ? (hasActive ? L"撤销上报" : L"立即上报")
-                          : (hasActive ? L"Cancel Report" : L"Report Now"),
-                     -1, &btnFont,
-                     Gdiplus::RectF(padX + 16.0f, row1Y, fullW - 32.0f, rowH),
+        g.FillRectangle(&redBrush, 0.0f, 0.0f, static_cast<float>(SCREEN_W), 148.0f);
+        g.DrawString(isZh ? L"选择您需要的服务" : L"Select a Service",
+                     -1, &titleFont,
+                     Gdiplus::RectF(16.0f, 26.0f, static_cast<float>(SCREEN_W) - 32.0f, 122.0f),
                      &centerFmt, &whiteBrush);
 
-        // --------------------------------------------------------------------
-        // 4. Row 2: Dispatch Radio Monitor Cycle Button (full width)
-        //    auto -> white bg + blue text
-        //    on   -> blue bg  + white text
-        //    off  -> gray bg  + white text
-        // --------------------------------------------------------------------
-        const float row2Y = row1Y + rowH + rowGap; // 988
-        const bool row2Sel = (focusRow == 2);
-        Gdiplus::Color row2Fill = colWhite;
-        Gdiplus::Color row2Text = colBrandBlue;
-        Gdiplus::Color row2Border = colBrandBlue;
-        const wchar_t* radioText = isZh ? L"调度电台监听：自动" : L"Dispatch Radio: Auto";
-        if (radioOv > 0) {
-            row2Fill = colBrandBlue;
-            row2Text = colWhite;
-            row2Border = colFocusRing;
-            radioText = isZh ? L"调度电台监听：开" : L"Dispatch Radio: ON";
-        } else if (radioOv < 0) {
-            row2Fill = colGrayBtn;
-            row2Text = colWhite;
-            row2Border = colGrayRing;
-            radioText = isZh ? L"调度电台监听：关" : L"Dispatch Radio: OFF";
-        }
-        FillRoundedRect(g, padX, row2Y, fullW, rowH, 26.0f, row2Fill);
-        if (radioOv == 0) {
-            StrokeRoundedRect(g, padX, row2Y, fullW, rowH, 26.0f, colBrandBlue, row2Sel ? 5.0f : 3.0f);
-        }
-        if (row2Sel) {
-            StrokeRoundedRect(g, padX - 6.0f, row2Y - 6.0f, fullW + 12.0f, rowH + 12.0f, 32.0f, row2Border, 5.5f);
-        }
-        Gdiplus::SolidBrush row2TextBrush(row2Text);
-        g.DrawString(radioText, -1, &radioFont,
-                     Gdiplus::RectF(padX + 16.0f, row2Y, fullW - 32.0f, rowH),
-                     &centerFmt, &row2TextBrush);
+        static const wchar_t* const kLabelsZh[3] = { L"警察", L"消防", L"医疗" };
+        static const wchar_t* const kLabelsEn[3] = { L"Police", L"Fire", L"Medical" };
+        static const wchar_t* const kEnRouteZh[3] = { L"警方单位已在路上", L"消防单位已在路上", L"医疗单位已在路上" };
+        static const wchar_t* const kEnRouteEn[3] = { L"Police Unit En Route", L"Fire Unit En Route", L"Medical Unit En Route" };
 
-        // --------------------------------------------------------------------
-        // 5. Bottom Control Hint (small gray centered text)
-        // --------------------------------------------------------------------
-        const float hintY = row2Y + rowH + 22.0f; // 1116
-        g.DrawString(isZh ? L"↑↓←→选择 Enter确定 Backspace退出"
-                          : L"Arrows: Select  Enter: OK  Backspace: Exit",
+        const float padX = 38.0f;
+        const float btnW = static_cast<float>(SCREEN_W) - padX * 2.0f;
+        const float topY = 178.0f;
+        const float btnH = 288.0f;
+        const float btnGap = 26.0f;
+
+        for (int i = 0; i < 3; ++i) {
+            const float by = topY + static_cast<float>(i) * (btnH + btnGap);
+            const int st = btnState[i];
+            const bool isSel = (focusRow == i);
+
+            const Gdiplus::Color fill = (st == ems911::BTN_NORMAL) ? btnFills[i] : colGrayBtn;
+            const Gdiplus::Color ring = (st == ems911::BTN_NORMAL) ? focusRings[i] : grayRing;
+
+            FillRoundedRect(g, padX, by, btnW, btnH, 28.0f, fill);
+            if (isSel) {
+                StrokeRoundedRect(g, padX - 6.0f, by - 6.0f, btnW + 12.0f, btnH + 12.0f, 34.0f, ring, 6.0f);
+                StrokeRoundedRect(g, padX + 3.0f, by + 3.0f, btnW - 6.0f, btnH - 6.0f, 25.0f,
+                                  Gdiplus::Color(180, 255, 255, 255), 3.0f);
+            }
+
+            if (st == ems911::BTN_EN_ROUTE) {
+                g.DrawString(isZh ? kEnRouteZh[i] : kEnRouteEn[i], -1, &activeMainFont,
+                             Gdiplus::RectF(padX + 20.0f, by + 92.0f, btnW - 40.0f, 68.0f),
+                             &centerFmt, &whiteBrush);
+                g.DrawString(isZh ? L"再次点按以取消" : L"Press again to cancel", -1, &activeSubFont,
+                             Gdiplus::RectF(padX + 20.0f, by + 166.0f, btnW - 40.0f, 46.0f),
+                             &centerFmt, &subWhiteBrush);
+            } else if (st == ems911::BTN_NO_EMERGENCY) {
+                g.DrawString(isZh ? L"附近无紧急情况" : L"No Emergency Nearby", -1, &noEmergFont,
+                             Gdiplus::RectF(padX + 20.0f, by + 108.0f, btnW - 40.0f, 72.0f),
+                             &centerFmt, &whiteBrush);
+            } else {
+                const float iconSize = 86.0f;
+                const float iconCx = padX + btnW * 0.5f;
+                const float iconCy = by + 56.0f + iconSize * 0.5f;
+                if (g_svcIcons[i].loaded) {
+                    DrawRawRgbaIcon(g, g_svcIcons[i].rgba, g_svcIcons[i].w, g_svcIcons[i].h,
+                                    iconCx - iconSize * 0.5f, by + 56.0f, iconSize, iconSize);
+                } else if (i == 0) {
+                    DrawVectorPoliceShield(g, iconCx, iconCy, iconSize);
+                } else if (i == 1) {
+                    DrawVectorFireFlame(g, iconCx, iconCy, iconSize);
+                } else {
+                    DrawVectorMedicalCross(g, iconCx, iconCy, iconSize);
+                }
+                g.DrawString(isZh ? kLabelsZh[i] : kLabelsEn[i], -1, &btnLabelFont,
+                             Gdiplus::RectF(padX + 20.0f, by + 162.0f, btnW - 40.0f, 74.0f),
+                             &centerFmt, &whiteBrush);
+            }
+        }
+
+        g.DrawString(isZh ? L"↑↓选择  Space确定  Ctrl退出"
+                          : L"↑↓ Select  Space: Confirm  Ctrl: Exit",
                      -1, &footerHintFont,
-                     Gdiplus::RectF(16.0f, hintY, static_cast<float>(SCREEN_W) - 32.0f, 54.0f),
-                     &centerFmt, &grayBrush);
+                     Gdiplus::RectF(16.0f, 1126.0f, static_cast<float>(SCREEN_W) - 32.0f, 56.0f),
+                     &centerFmt, &grayHintBrush);
 
         if (UploadBitmapToVise(bmp, kMainTexName, &g_mainTexKey)) {
-            g_drawnFocusRow = focusRow;
-            g_drawnLevel    = level;
-            g_drawnReported = reportedStars;
-            g_drawnRadio    = radioOv;
-            g_drawnLang     = isZh ? 1 : 0;
+            g_drawnFocusRow    = focusRow;
+            g_drawnBtnState[0] = btnState[0];
+            g_drawnBtnState[1] = btnState[1];
+            g_drawnBtnState[2] = btnState[2];
+            g_drawnLang        = isZh ? 1 : 0;
         }
     }
 
@@ -2830,7 +3952,7 @@ namespace vphone {
         if (!hCore) {
             if (!g_uiWarned) {
                 g_uiWarned = true;
-                Log("callVCPD [phone]: vise_core.dll not loaded; native phone UI idle (legacy hotkey still available)");
+                Log("callVCPD [phone]: vise_core.dll not loaded; native phone UI idle");
             }
             return false;
         }
@@ -2939,61 +4061,106 @@ namespace vphone {
         return ok;
     }
 
-    static void EnsureIconLoaded() {
-        if (g_iconAttempted || !g_uiBound) return;
-        g_iconAttempted = true;
-        if (!VPHONE_HAS(picture_rgba)) return;
-        int w = 0, h = 0;
-        bool fromFile = LoadIconPngRgba(g_cfg.icon_png, g_iconRgba, 256, &w, &h);
-        if (!fromFile) {
-            w = 128;
-            h = 128;
-            for (int i = 0; i < w * h; ++i) {
-                g_iconRgba[i * 4 + 0] = BRAND_R;
-                g_iconRgba[i * 4 + 1] = BRAND_G;
-                g_iconRgba[i * 4 + 2] = BRAND_B;
-                g_iconRgba[i * 4 + 3] = 255;
+    static void SampleBrandRedFromIcon(const uint8_t* rgba, int w, int h) {
+        if (!rgba || w <= 0 || h <= 0) return;
+        uint64_t sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const uint8_t* p = rgba + (y * w + x) * 4;
+                if (p[3] > 200 && p[0] > 150 && p[0] > static_cast<int>(p[1]) + 60 && p[0] > static_cast<int>(p[2]) + 60) {
+                    sumR += p[0];
+                    sumG += p[1];
+                    sumB += p[2];
+                    ++cnt;
+                }
             }
-            Log("callVCPD [phone]: external icon '%s' not loaded; using 128x128 brand-blue fallback", g_cfg.icon_png);
         }
-        g_iconW = w;
-        g_iconH = h;
-        g_iconHasPixels = true;
-
-        uint64_t key = 0;
-        const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-        vise_status_t st = g_ui.picture_rgba(g_ui.ctx, "callvcpd_badge", static_cast<uint32_t>(w), static_cast<uint32_t>(h), g_iconRgba, bytes, &key);
-        if (st == VISE_OK && key != 0) {
-            g_iconKey = key;
-            Log("callVCPD [phone]: registered %dx%d icon (%s, key=0x%016llX)",
-                w, h, fromFile ? g_cfg.icon_png : "fallback", (unsigned long long)key);
-        } else {
-            Log("callVCPD [phone]: picture_rgba returned %d (key=0x%016llX)", static_cast<int>(st), (unsigned long long)key);
+        if (cnt > 100) {
+            g_brandRedR = static_cast<uint8_t>(sumR / cnt);
+            g_brandRedG = static_cast<uint8_t>(sumG / cnt);
+            g_brandRedB = static_cast<uint8_t>(sumB / cnt);
         }
     }
 
-    static void DispatchFromPhone(int level, const char* source, ULONGLONG now) {
-        if ((now - g_lastDispatchMs) < 1500) {
-            Log("callVCPD [phone:%s]: dispatch debounced", source);
-            return;
+    static void EnsureIconLoaded(ULONGLONG now) {
+        if (g_iconKey != 0 || !g_uiBound) return;
+        if (!VPHONE_HAS(picture_rgba)) return;
+        if (g_iconAttempted && now < g_nextIconTryMs) return;
+        g_iconAttempted = true;
+        g_nextIconTryMs = now + 3000ULL;
+
+        if (!g_iconHasPixels) {
+            int w = 0, h = 0;
+            const char* usedName = g_cfg.icon_png;
+            bool fromFile = LoadIconPngRgba(g_cfg.icon_png, g_iconRgba, 256, &w, &h);
+            if (!fromFile && std::strcmp(g_cfg.icon_png, "callVCPD_icon.png") != 0) {
+                usedName = "callVCPD_icon.png";
+                fromFile = LoadIconPngRgba(usedName, g_iconRgba, 256, &w, &h);
+            }
+            if (!fromFile) {
+                w = 128;
+                h = 128;
+                for (int i = 0; i < w * h; ++i) {
+                    g_iconRgba[i * 4 + 0] = g_brandRedR;
+                    g_iconRgba[i * 4 + 1] = g_brandRedG;
+                    g_iconRgba[i * 4 + 2] = g_brandRedB;
+                    g_iconRgba[i * 4 + 3] = 255;
+                }
+                Log("callVCPD [phone]: external icon '%s' not loaded; using 128x128 brand-red fallback", g_cfg.icon_png);
+            } else {
+                SampleBrandRedFromIcon(g_iconRgba, w, h);
+                Log("callVCPD [phone]: loaded external icon '%s' (%dx%d)", usedName, w, h);
+            }
+            g_iconW = w;
+            g_iconH = h;
+            g_iconHasPixels = true;
+
+            const char* svcIconNames[3] = { g_cfg.police_icon_png, g_cfg.fire_icon_png, g_cfg.medical_icon_png };
+            for (int i = 0; i < 3; ++i) {
+                int sw = 0, sh = 0;
+                if (LoadIconPngRgba(svcIconNames[i], g_svcIcons[i].rgba, 256, &sw, &sh)) {
+                    g_svcIcons[i].w = sw;
+                    g_svcIcons[i].h = sh;
+                    g_svcIcons[i].loaded = true;
+                    Log("callVCPD [phone]: loaded custom service icon[%d] '%s' (%dx%d)", i, svcIconNames[i], sw, sh);
+                }
+            }
         }
-        EntityRef player = GetPlayerPed();
-        if (!player.Valid() || IsEntityDead(player)) {
-            return;
+
+        uint64_t key = 0;
+        const size_t bytes = static_cast<size_t>(g_iconW) * static_cast<size_t>(g_iconH) * 4u;
+        vise_status_t st = g_ui.picture_rgba(g_ui.ctx, "callvcpd_badge", static_cast<uint32_t>(g_iconW), static_cast<uint32_t>(g_iconH), g_iconRgba, bytes, &key);
+        if (st == VISE_OK && key != 0) {
+            g_iconKey = key;
+            Log("callVCPD [phone]: registered %dx%d icon (brandRed=#%02X%02X%02X, key=0x%016llX)",
+                g_iconW, g_iconH,
+                g_brandRedR, g_brandRedG, g_brandRedB, (unsigned long long)key);
+        } else if (!g_iconWarned) {
+            g_iconWarned = true;
+            Log("callVCPD [phone]: picture_rgba returned %d (key=0x%016llX), will retry", static_cast<int>(st), (unsigned long long)key);
         }
-        g_lastDispatchMs = now;
-        g_reportedLevel = (level >= 1 && level <= 5) ? level : 2;
-        Log("callVCPD [phone:%s]: dispatch %d stars (dispatch_mode=%d)", source, level, g_cfg.dispatch_mode);
-        if (g_cfg.dispatch_mode == 1) {
-            DispatchVirtualAnchorBlueCircle(player, level);
-        } else {
-            DispatchLegacyPlayerWanted(player, level);
+    }
+
+    static void OpenAppScreen(ULONGLONG now, void* ctx, const char* trigger) {
+        RefreshGameLanguage(now, true);
+        g_screenUp = true;
+        g_phone_app_open.store(true, std::memory_order_release);
+        g_screenAtMs = now;
+        g_focusRow = 0;
+        g_drawnFocusRow = -1;
+        ClearPendingNav();
+        if (VPHONE_HAS(phone_overlay_set)) {
+            g_overlayClaimed = (g_ui.phone_overlay_set(ctx, OVERLAY_TOKEN, 1,
+                                IsUiChinese() ? "紧急呼叫" : "911") == VISE_OK);
         }
+        BuildSplashTexture();
+        Log("callVCPD [phone]: 911 app opened via %s (lang=%s)", trigger ? trigger : "?", IsUiChinese() ? "zh" : "en");
     }
 
     static void CloseAppScreen(ULONGLONG now, bool graceCancel, const char* reason) {
         if (!g_screenUp) return;
         g_screenUp = false;
+        g_lastClosedMs = now;
         g_phone_app_open.store(false, std::memory_order_release);
         DetachRenderTarget();
         if (g_overlayClaimed && g_uiBound && VPHONE_HAS(phone_overlay_set)) {
@@ -3002,54 +4169,55 @@ namespace vphone {
         }
         ClearPendingNav();
         if (graceCancel) {
-            g_cancelGraceUntil = now + 220;
+            g_cancelGraceUntil = now + 350ULL;
+            g_waitCancelKeyUp = true;
+            g_cancelHardLimitMs = now + 900ULL;
+            DisableControlsList(kPhoneCancelControls, sizeof(kPhoneCancelControls) / sizeof(kPhoneCancelControls[0]));
         }
-        Log("callVCPD [phone]: VCPD app closed (%s)", reason ? reason : "?");
+        Log("callVCPD [phone]: 911 app closed (%s)", reason ? reason : "?");
     }
 
     static void Tick(ULONGLONG now) {
-        if (g_cfg.ui_mode != 1 && g_cfg.ui_mode != 2) return;
         if (!TryBindViseGameUi(now)) return;
-        EnsureIconLoaded();
         void* ctx = g_ui.ctx;
 
-        // Mode 2: Native Contacts entry ("VCPD 911") for 1-click dispatch
-        if (g_cfg.ui_mode == 2) {
-            if (!VPHONE_HAS(phone_contact_add) || !VPHONE_HAS(phone_contact_poll)) return;
-            if (g_contactId == 0 && now >= g_nextContactTryMs) {
-                g_nextContactTryMs = now + 5000;
-                uint32_t cid = 0;
-                vise_status_t st = g_ui.phone_contact_add(ctx, 0, "VCPD 911", "Emergency dispatch", g_iconKey, &cid);
-                if (cid != 0) {
-                    g_contactId = cid;
-                    Log("callVCPD [phone]: added contact 'VCPD 911' (id=0x%08X st=%d)", cid, static_cast<int>(st));
-                } else if (!g_contactWarned) {
-                    g_contactWarned = true;
-                    Log("callVCPD [phone]: contact not added yet (st=%d)", static_cast<int>(st));
-                }
-            }
-            if (g_contactId != 0) {
-                uint32_t calledId = 0;
-                if (g_ui.phone_contact_poll(ctx, g_contactId, &calledId) == VISE_OK && calledId != 0) {
-                    DispatchFromPhone(g_level, "contact", now);
-                }
-            }
-            return;
-        }
-
-        // Mode 1: Independent non-clone "VCPD" phone app drawn onto the held 3D phone RT
         if (!VPHONE_HAS(phone_app_add) || !VPHONE_HAS(phone_app_poll) || !VPHONE_HAS(phone_screen_state)) {
             return;
         }
 
         if (g_tileId == 0) {
+            EntityRef player = GetPlayerPed();
+            if (!player.Valid() || !DoesEntityExist(player)) return;
+            EnsureIconLoaded(now);
+            if (g_iconKey == 0) return;
+        } else {
+            EnsureIconLoaded(now);
+        }
+
+        const int curTileLang = IsUiChinese() ? 1 : 0;
+        if (g_tileId != 0 && !g_screenUp && g_tileLang >= 0 && g_tileLang != curTileLang &&
+            VPHONE_HAS(phone_app_remove)) {
+            g_ui.phone_app_remove(ctx, g_tileId);
+            g_tileId = 0;
+            g_tileMissingSinceMs = 0;
+            g_tileMissingLogged = false;
+            g_nextTileTryMs = 0;
+        }
+
+        if (g_tileId == 0) {
             if (now < g_nextTileTryMs) return;
             g_nextTileTryMs = now + 5000;
+            RefreshGameLanguage(now, true);
+            const bool isZhTile = IsUiChinese();
+            const char* tileLabel = isZhTile ? "紧急呼叫" : "911";
             uint32_t tid = 0;
-            vise_status_t st = g_ui.phone_app_add(ctx, "callvcpd", "VCPD", g_iconKey, &tid);
+            vise_status_t st = g_ui.phone_app_add(ctx, "callvcpd", tileLabel, g_iconKey, &tid);
             if (tid != 0) {
                 g_tileId = tid;
-                Log("callVCPD [phone]: added standalone tile 'VCPD' (id=0x%08X st=%d)", tid, static_cast<int>(st));
+                g_tileLang = isZhTile ? 1 : 0;
+                g_tileMissingSinceMs = 0;
+                g_tileMissingLogged = false;
+                Log("callVCPD [phone]: added standalone tile '%s' (id=0x%08X st=%d)", tileLabel, tid, static_cast<int>(st));
             } else if (!g_tileWarned) {
                 g_tileWarned = true;
                 Log("callVCPD [phone]: home tile not added yet (st=%d)", static_cast<int>(st));
@@ -3057,25 +4225,69 @@ namespace vphone {
             return;
         }
 
-        if (now < g_cancelGraceUntil) {
+        if (!g_screenUp && (now < g_cancelGraceUntil || (g_waitCancelKeyUp && now < g_cancelHardLimitMs))) {
             DisableControlsList(kPhoneCancelControls, sizeof(kPhoneCancelControls) / sizeof(kPhoneCancelControls[0]));
+            if (now >= g_cancelGraceUntil) {
+                const bool held = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) ||
+                                  ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) ||
+                                  ((GetAsyncKeyState(VK_BACK) & 0x8000) != 0);
+                if (!held) {
+                    g_waitCancelKeyUp = false;
+                }
+            }
+        } else if (g_waitCancelKeyUp && now >= g_cancelHardLimitMs) {
+            g_waitCancelKeyUp = false;
         }
 
         uint32_t openedId = 0;
         if (g_ui.phone_app_poll(ctx, g_tileId, &openedId) == VISE_OK && openedId != 0 && !g_screenUp) {
-            RefreshGameLanguage(now, true);
-            g_screenUp = true;
-            g_phone_app_open.store(true, std::memory_order_release);
-            g_screenAtMs = now;
-            g_focusRow = 0;
-            g_drawnFocusRow = -1;
-            ClearPendingNav();
-            if (VPHONE_HAS(phone_overlay_set)) {
-                g_overlayClaimed = (g_ui.phone_overlay_set(ctx, OVERLAY_TOKEN, 1, "VCPD") == VISE_OK);
+            OpenAppScreen(now, ctx, "poll");
+        } else if (!g_screenUp && VPHONE_HAS(phone_grid_snapshot) && now > g_lastClosedMs + 400ULL) {
+            vise_gameui_phone_state_v1 pst{};
+            pst.size = static_cast<uint32_t>(sizeof(pst));
+            if (g_ui.phone_screen_state(ctx, &pst) == VISE_OK &&
+                pst.home_active != 0 && pst.home_fill_active == 0 && pst.native_overlay_busy == 0) {
+                vise_gameui_phone_grid_v1 grid{};
+                grid.size = static_cast<uint32_t>(sizeof(grid));
+                if (g_ui.phone_grid_snapshot(ctx, &grid) == VISE_OK && grid.count > 0 && grid.count <= 64) {
+                    bool tileFound = false;
+                    for (uint32_t i = 0; i < grid.count; ++i) {
+                        if (grid.tiles[i].app_id == g_tileId) {
+                            tileFound = true;
+                            break;
+                        }
+                    }
+                    if (!tileFound) {
+                        if (g_tileMissingSinceMs == 0) g_tileMissingSinceMs = now;
+                        if (!g_tileMissingLogged && (now - g_tileMissingSinceMs) >= 1500ULL) {
+                            g_tileMissingLogged = true;
+                            Log("callVCPD [phone]: warning tile 0x%08X not present in grid count=%u", g_tileId, grid.count);
+                        }
+                    } else {
+                        g_tileMissingSinceMs = 0;
+                        g_tileMissingLogged = false;
+                        if (grid.inputs_enabled != 0 &&
+                            grid.focused_index >= 0 &&
+                            static_cast<uint32_t>(grid.focused_index) < grid.count &&
+                            grid.tiles[grid.focused_index].app_id == g_tileId &&
+                            (pst.focused_app_kind != VISE_GAMEUI_PHONE_FOCUS_VISE_APP || pst.focused_app_id != g_tileId)) {
+                            if ((now - g_desyncLoggedMs) >= 3000ULL) {
+                                g_desyncLoggedMs = now;
+                                Log("callVCPD [phone]: focus desync on tile slot=%d (pstKind=%u pstId=0x%X)",
+                                    grid.focused_index, pst.focused_app_kind, pst.focused_app_id);
+                            }
+                            if (NativeIsControlJustPressed(0, Joaat("INPUT_CELLPHONE_SELECT")) ||
+                                NativeIsControlJustPressed(0, Joaat("INPUT_FRONTEND_ACCEPT"))) {
+                                DisableControlAction(0, Joaat("INPUT_CELLPHONE_SELECT"), true);
+                                DisableControlAction(0, Joaat("INPUT_FRONTEND_ACCEPT"), true);
+                                OpenAppScreen(now, ctx, "grid_failsafe");
+                            }
+                        }
+                    }
+                }
+            } else {
+                g_tileMissingSinceMs = 0;
             }
-            BuildSplashTexture();
-            Log("callVCPD [phone]: standalone 3D VCPD app opened (level=%d lang=%s)",
-                g_level, IsUiChinese() ? "zh" : "en");
         }
 
         if (!g_screenUp) {
@@ -3092,13 +4304,10 @@ namespace vphone {
         bool haveState = (g_ui.phone_screen_state(ctx, &pst) == VISE_OK);
         bool phoneOpen = (openFlag != 0) || (haveState && pst.home_active != 0);
 
-        // Consume navigation requests
-        const bool upReq    = g_phone_up_req.exchange(false, std::memory_order_acq_rel);
-        const bool downReq  = g_phone_down_req.exchange(false, std::memory_order_acq_rel);
-        const bool leftReq  = g_phone_left_req.exchange(false, std::memory_order_acq_rel);
-        const bool rightReq = g_phone_right_req.exchange(false, std::memory_order_acq_rel);
-        const bool okReq    = g_phone_ok_req.exchange(false, std::memory_order_acq_rel);
-        const bool backReq  = g_phone_back_req.exchange(false, std::memory_order_acq_rel);
+        const bool upReq   = g_phone_up_req.exchange(false, std::memory_order_acq_rel);
+        const bool downReq = g_phone_down_req.exchange(false, std::memory_order_acq_rel);
+        const bool okReq   = g_phone_ok_req.exchange(false, std::memory_order_acq_rel);
+        const bool backReq = g_phone_back_req.exchange(false, std::memory_order_acq_rel);
 
         EntityRef player = GetPlayerPed();
         if (!phoneOpen || !player.Valid() || IsEntityDead(player)) {
@@ -3106,7 +4315,6 @@ namespace vphone {
             return;
         }
 
-        // Suppress stock home-grid navigation/sounds/cancel while our 3D screen is active
         DisableControlsList(kPhoneNavControls, sizeof(kPhoneNavControls) / sizeof(kPhoneNavControls[0]));
 
         const ULONGLONG elapsed = now - g_screenAtMs;
@@ -3115,75 +4323,37 @@ namespace vphone {
             return;
         }
 
-        const bool inSplash = (elapsed < SPLASH_TOTAL_MS);
-        int reportedStars = GetActiveReportedStars();
-
-        if (!inSplash) {
+        if (elapsed >= SPLASH_TOTAL_MS) {
             if (upReq) {
                 g_focusRow = (g_focusRow + 2) % 3;
             } else if (downReq) {
                 g_focusRow = (g_focusRow + 1) % 3;
             }
-
-            if (g_focusRow == 0) {
-                if (leftReq) {
-                    g_level = (g_level == 1) ? 5 : (g_level - 1);
-                    g_sel = g_level - 1;
-                } else if (rightReq || okReq) {
-                    g_level = (g_level % 5) + 1;
-                    g_sel = g_level - 1;
-                }
-            } else if (g_focusRow == 1) {
-                if (okReq) {
-                    if (reportedStars > 0) {
-                        CancelAllAlertsAndAnchors(now);
-                        g_reportedLevel = 0;
-                        reportedStars = 0;
-                        Log("callVCPD [phone]: cancelled active alerts");
-                    } else {
-                        DispatchFromPhone(g_level, "app", now);
-                        reportedStars = GetActiveReportedStars();
-                    }
-                }
-            } else if (g_focusRow == 2) {
-                if (okReq || rightReq) {
-                    if (g_scannerOverride == 0) g_scannerOverride = 1;
-                    else if (g_scannerOverride > 0) g_scannerOverride = -1;
-                    else g_scannerOverride = 0;
-                    g_cfg.scanner_radio_mode = g_scannerOverride;
-                    SaveScannerRadioMode(g_scannerOverride);
-                    g_scanner.SetManualOverride(g_scannerOverride);
-                    MaintainBlueCircleScanner(now);
-                    Log("callVCPD [phone]: dispatch radio override -> %d (saved to ini)", g_scannerOverride);
-                } else if (leftReq) {
-                    if (g_scannerOverride == 0) g_scannerOverride = -1;
-                    else if (g_scannerOverride < 0) g_scannerOverride = 1;
-                    else g_scannerOverride = 0;
-                    g_cfg.scanner_radio_mode = g_scannerOverride;
-                    SaveScannerRadioMode(g_scannerOverride);
-                    g_scanner.SetManualOverride(g_scannerOverride);
-                    MaintainBlueCircleScanner(now);
-                    Log("callVCPD [phone]: dispatch radio override -> %d (saved to ini)", g_scannerOverride);
-                }
+            if (okReq && (now - g_lastOkMs) >= 350ULL) {
+                g_lastOkMs = now;
+                ems911::ToggleService(g_focusRow, now);
             }
         }
 
-        // Re-rasterize main screen ONLY when visual state changes
         const bool isZh = IsUiChinese();
         const int curLang = isZh ? 1 : 0;
+        const int curState[3] = {
+            static_cast<int>(ems911::GetButtonState(0, now)),
+            static_cast<int>(ems911::GetButtonState(1, now)),
+            static_cast<int>(ems911::GetButtonState(2, now)),
+        };
         if (g_mainTexKey == 0ULL ||
             g_drawnFocusRow != g_focusRow ||
-            g_drawnLevel    != g_level ||
-            g_drawnReported != reportedStars ||
-            g_drawnRadio    != g_scannerOverride ||
-            g_drawnLang     != curLang) {
-            BuildMainTexture(g_focusRow, g_level, reportedStars, g_scannerOverride, isZh);
+            g_drawnBtnState[0] != curState[0] ||
+            g_drawnBtnState[1] != curState[1] ||
+            g_drawnBtnState[2] != curState[2] ||
+            g_drawnLang != curLang) {
+            BuildMainTexture(g_focusRow, curState, isZh);
         }
-        if (!g_splashBuilt || g_splashLang != curLang) {
+        if (!g_splashBuilt) {
             BuildSplashTexture();
         }
 
-        // Render onto the 3D held phone entity's RenderTarget
         if (!EnsureRenderTargetAttached(player)) {
             return;
         }
@@ -3214,7 +4384,6 @@ namespace vphone {
 
     static void Shutdown() {
         if (g_shutdownOnce.exchange(true, std::memory_order_acq_rel)) return;
-        layered_ui::Hide();
         CloseAppScreen(GetTickCount64(), false, "shutdown");
         if (g_uiBound) {
             void* ctx = g_ui.ctx;
@@ -3232,10 +4401,6 @@ namespace vphone {
                 g_ui.phone_app_remove(ctx, g_tileId);
                 g_tileId = 0;
             }
-            if (g_contactId != 0 && VPHONE_HAS(phone_contact_remove)) {
-                g_ui.phone_contact_remove(ctx, g_contactId);
-                g_contactId = 0;
-            }
             g_uiBound = false;
         }
         if (g_gdipStarted) {
@@ -3250,7 +4415,6 @@ namespace vphone {
 }
 
 static void OnUnloadCallback() {
-    // Only signal the script fiber to exit; vphone::Shutdown() invokes GTA VI natives and must run on ScriptMain.
     g_stopRequested.store(true, std::memory_order_release);
 }
 
@@ -3259,19 +4423,13 @@ static void OnUnloadCallback() {
 // ============================================================================
 static void ScriptMain() {
     LoadConfig();
-    g_sel = g_cfg.initial_level - 1;
-    vphone::g_level = g_cfg.initial_level;
     InitEnginePointers();
-    vphone::g_scannerOverride = g_cfg.scanner_radio_mode;
     g_scanner.SetManualOverride(g_cfg.scanner_radio_mode);
-    if (g_cfg.ui_mode == 3) {
-        layered_ui::Start();
-    }
 
     ULONGLONG start = GetTickCount64();
     g_ready_tick = start + static_cast<ULONGLONG>(g_cfg.startup_delay_ms);
-    ULONGLONG lastMaintainMs = 0;
-    ULONGLONG lastScannerMs  = 0;
+    ULONGLONG lastLangMs    = 0;
+    ULONGLONG lastScannerMs = 0;
 
     while (!g_stopRequested.load(std::memory_order_acquire)) {
         if (!g_cfg.enabled) {
@@ -3282,100 +4440,25 @@ static void ScriptMain() {
         ULONGLONG now = GetTickCount64();
         if (now < g_ready_tick) continue;
 
-        bool menuOpen = g_menu_open.load(std::memory_order_acquire);
-
-        // Keep post-close input drain running every frame until closing key is released + grace tail finishes
-        if (!menuOpen && g_drain_active.load(std::memory_order_acquire)) {
-            TickInputDrain(now);
-        }
-
-        if (!menuOpen && (now - lastScannerMs) >= 150) {
+        if ((now - lastScannerMs) >= 150) {
             lastScannerMs = now;
             fast_mem::BeginTick(static_cast<DWORD>(now));
-            MaintainBlueCircleScanner(now);
+            ems911::Maintain(now);
+            MaintainEmergencyScanner(now);
         }
 
-        if (!menuOpen && (now - lastMaintainMs) >= 1000) {
-            lastMaintainMs = now;
+        if ((now - lastLangMs) >= 1000) {
+            lastLangMs = now;
             RefreshGameLanguage(now);
-            MaintainVirtualAnchors(now);
         }
 
-        if (!menuOpen && (g_cfg.ui_mode == 1 || g_cfg.ui_mode == 2)) {
-            vphone::Tick(now);
-        }
-
-        if (g_cfg.ui_mode == 3 && !menuOpen && !g_drain_active.load(std::memory_order_acquire) &&
-            g_open_req.load(std::memory_order_acquire) && now > g_ready_tick + 1500) {
-            g_open_req.store(false, std::memory_order_release);
-            g_up_req.store(false, std::memory_order_release);
-            g_down_req.store(false, std::memory_order_release);
-            g_ok_req.store(false, std::memory_order_release);
-            g_cancel_req.store(false, std::memory_order_release);
-            RefreshGameLanguage(now, true);
-            g_menu_open.store(true, std::memory_order_release);
-            menuOpen = true;
-            FreezeWorld(true);
-            ApplyInputBlockFrame();
-            Log("callVCPD: overlay opened (world frozen, dual-layer input blocked)");
-        }
-
-        if (menuOpen) {
-            ApplyInputBlockFrame();
-            if (g_up_req.exchange(false, std::memory_order_acq_rel))   { g_sel = (g_sel + 4) % 5; }
-            if (g_down_req.exchange(false, std::memory_order_acq_rel)) { g_sel = (g_sel + 1) % 5; }
-
-            if (g_cancel_req.exchange(false, std::memory_order_acq_rel)) {
-                g_up_req.store(false, std::memory_order_release);
-                g_down_req.store(false, std::memory_order_release);
-                g_ok_req.store(false, std::memory_order_release);
-                g_menu_open.store(false, std::memory_order_release);
-                layered_ui::Hide();
-                StartInputDrain(now);
-                FreezeWorld(false);
-                Log("callVCPD: overlay closed (cancel, draining release + %dms grace)", g_cfg.close_block_grace_ms);
-                continue;
-            }
-            if (g_ok_req.exchange(false, std::memory_order_acq_rel)) {
-                g_up_req.store(false, std::memory_order_release);
-                g_down_req.store(false, std::memory_order_release);
-                g_cancel_req.store(false, std::memory_order_release);
-                g_menu_open.store(false, std::memory_order_release);
-                layered_ui::Hide();
-                StartInputDrain(now);
-                FreezeWorld(false);
-                // Drain confirm key (A/Enter) BEFORE spawnPed so it cannot leak during multi-frame streaming
-                DrainBeforeBlockingCall(900);
-                EntityRef player = GetPlayerPed();
-                if (player.Valid() && !IsEntityDead(player)) {
-                    int lvl = g_sel + 1;
-                    Log("callVCPD: overlay confirm %d stars (dispatch_mode=%d)", lvl, g_cfg.dispatch_mode);
-                    if (g_cfg.dispatch_mode == 1) {
-                        DispatchVirtualAnchorBlueCircle(player, lvl);
-                    } else {
-                        DispatchLegacyPlayerWanted(player, lvl);
-                    }
-                }
-                continue;
-            }
-            layered_ui::PublishLegacy(true, g_sel, IsUiChinese());
-        }
-        g_up_req.store(false, std::memory_order_release);
-        g_down_req.store(false, std::memory_order_release);
-        g_ok_req.store(false, std::memory_order_release);
-        g_cancel_req.store(false, std::memory_order_release);
+        vphone::Tick(now);
     }
 
-    if (g_menu_open.load(std::memory_order_acquire) || g_drain_active.load(std::memory_order_acquire)) {
-        g_menu_open.store(false, std::memory_order_release);
-        g_drain_active.store(false, std::memory_order_release);
-        FreezeWorld(false);
-    }
+    ems911::Shutdown();
     vphone::Shutdown();
-    layered_ui::Stop();
     ShutdownAmbientScanner2D(true);
-    g_scanner.Shutdown(CountActiveLawIncidents() > 0);
-    CleanupAllVirtualAnchors();
+    g_scanner.Shutdown(CountActiveEmergencyIncidents() > 0);
 }
 
 // ============================================================================
@@ -3397,7 +4480,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
         if (vh::unloadHandlerRegister) {
             vh::unloadHandlerRegister(module, OnUnloadCallback);
         }
-        Log("callVCPD 5.6 loaded");
+        Log("callVCPD 7.3 (911 App) loaded");
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stopRequested.store(true, std::memory_order_release);
         if (g_owner) {

@@ -431,6 +431,7 @@ struct Config {
     float nativeNonLethalRadius    = 80.0f; // radius to apply non-lethal combat style to nearby cops
     bool  missionGuardEnabled    = true;    // suspend all ArrestNPC features while SET_MISSION_FLAG is active
     int   missionGuardResumeDelayMs = 2000;
+    bool  filterPop7Peds         = false;   // 1=strictly skip popType==7 (POPTYPE_MISSION), 0=allow freeroam popType==7
     bool  testSpawnKeyEnabled    = true;    // PageDown spawns wanted NPC + cop in front of player for testing
     bool  testSpawnUseNativeReportCrime = false; // 0 = CCrimeReport (with initial dispatch voice + ped/veh desc), 1 = LAW::REPORT_CRIME
     int   testSpawnKeyVk         = VK_NEXT; // 0x22 = PageDown
@@ -545,6 +546,7 @@ static void InitPathsAndConfig() {
     g_cfg.nativeNonLethalRadius    = rdFloat("native_nonlethal_radius", 80.0f);
     g_cfg.missionGuardEnabled    = rdInt("mission_guard_enabled", 1) != 0;
     g_cfg.missionGuardResumeDelayMs = rdInt("mission_guard_resume_delay_ms", 2000);
+    g_cfg.filterPop7Peds         = rdInt("filter_pop7_peds", 0) != 0;
     g_cfg.testSpawnKeyEnabled    = rdInt("test_spawn_key_enabled", 1) != 0;
     g_cfg.testSpawnUseNativeReportCrime = rdInt("test_spawn_use_native_report_crime", 0) != 0;
     {
@@ -1580,6 +1582,7 @@ struct PedSnap {
     bool      isArmedGun;
     bool      isDeadlyMelee;
     bool      isShooting;
+    int       wantedLevel;
     bool      isAnyWanted;
     bool      hasWantedOrIncident;
     bool      isCuffed;
@@ -2823,7 +2826,7 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         // Whitelist our own PageDown test pair AND non-cop peds that already carry mod-attached C4A
         // (vanilla mission/random-event NPCs never have C4A; PursuitDispatch Shift+= test drivers do).
         const bool isOwnTestPed = IsOwnTestArrestHandle(handle);
-        const bool isScriptPed = entity_script_guard::IsMissionOrPermanentPed(pedObj);
+        const bool isScriptPed = entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds);
         const bool hasC4A = (g_fnHasC4A && g_fnHasC4A(handle) != 0);
         if (isScriptPed && !isOwnTestPed && !hasC4A) continue;
 
@@ -2868,6 +2871,7 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
                               : CallBoolE(N_IS_PED_SHOOTING, ref);
         bool deadlyMelee = false;
 
+        int  wantedLevel = 0;
         bool isAnyWanted = false;
         bool wantedOrInc = false;
         bool cuffed = false;
@@ -2887,10 +2891,12 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
                                   CallBoolE(N_WAS_PED_KNOCKED_OUT, ref) ||
                                   CallBoolEI(N_IS_PED_BEING_STUNNED, ref, 0) ||
                                   CallBoolEI(N_GET_IS_TASK_ACTIVE, ref, TASK_ID_KNOCKED_OUT);
-                isAnyWanted = (CallIntE(N_GET_PLAYER_WANTED_LEVEL, ref) > 0) ||
+                wantedLevel = CallIntE(N_GET_PLAYER_WANTED_LEVEL, ref);
+                isAnyWanted = (wantedLevel > 0) ||
                               Native_IsLawIncidentActive(ref);
             }
-            wantedOrInc = isAnyWanted && !armedGun && !shooting && !deadlyMelee;
+            const bool arrestableStars = (wantedLevel >= 1 && wantedLevel <= 2);
+            wantedOrInc = isAnyWanted && arrestableStars && !armedGun && !shooting && !deadlyMelee;
         }
 
         PedSnap& p = g_peds[found++];
@@ -2903,6 +2909,7 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         p.isArmedGun          = armedGun;
         p.isDeadlyMelee       = deadlyMelee;
         p.isShooting          = shooting;
+        p.wantedLevel         = wantedLevel;
         p.isAnyWanted         = isAnyWanted;
         p.hasWantedOrIncident = wantedOrInc;
         p.isCuffed            = cuffed;
@@ -2959,6 +2966,17 @@ static void TickSessions(const EntityRef& playerRef, const Vec3& playerPos, int 
                     TransitionState(s, STATE_FIND_OR_CALL_VEHICLE, nowMs);
                 }
                 break;
+            }
+
+            if (!s.nativeArrestDispatched) {
+                const int curWL = CallIntE(N_GET_PLAYER_WANTED_LEVEL, s.suspectRef);
+                if (curWL >= 3) {
+                    Native_SetCanLawArrest(s.suspectRef, false);
+                    LogMsg("[ARREST] Aborting pre-cuff session for sus=0x%X (escalated to %d stars >= 3)",
+                           s.suspectHandle, curWL);
+                    ReleaseSessionCleanly(s, "escalated_3star", false);
+                    break;
+                }
             }
 
             if (s.nativeArrestDispatched && !s.nativeArrestFailed) {
@@ -4313,6 +4331,7 @@ static bool TryStartNewArrest(int pedCount, DWORD nowMs) {
             continue;
         }
         if (!p.inVehicle && !p.isDeadlyMelee && !p.isCuffed && !p.incapacitated &&
+            p.wantedLevel >= 1 && p.wantedLevel <= 2 &&
             (!g_cfg.nativeTaskArrestMode || p.isDownedNonLethal)) {
             anyEligibleSuspect = true;
         }
@@ -4332,6 +4351,7 @@ static bool TryStartNewArrest(int pedCount, DWORD nowMs) {
             const PedSnap& sus = g_peds[si];
             if (sus.isCop || sus.inVehicle || sus.isArmedGun || sus.isDeadlyMelee || sus.isShooting ||
                 sus.isCuffed || sus.incapacitated) continue;
+            if (sus.wantedLevel < 1 || sus.wantedLevel > 2) continue;
             if (IsRecentGunman(sus.handle, nowMs)) continue;
             if (WasSuspectHandled(sus.handle, nowMs)) continue;
             if (IsEntityInAnySession(sus.ref, sus.handle)) continue;
@@ -4441,8 +4461,8 @@ static bool TryStartNewArrest(int pedCount, DWORD nowMs) {
 
         PreBindOwnCruiserAndPartner(*freeSlot, cop.pos, pedCount, nowMs);
 
-        LogMsg("[START] cop=0x%X arresting non-firearm NPC=0x%X (dist=%.1fm wantedOrInc=%d immediate=%d downedNonLethal=%d bbOk=%d)",
-               cop.handle, sus.handle, sqrtf(bestD2),
+        LogMsg("[START] cop=0x%X arresting non-firearm NPC=0x%X (wl=%d dist=%.1fm wantedOrInc=%d immediate=%d downedNonLethal=%d bbOk=%d)",
+               cop.handle, sus.handle, sus.wantedLevel, sqrtf(bestD2),
                sus.hasWantedOrIncident ? 1 : 0, immediate ? 1 : 0, sus.isDownedNonLethal ? 1 : 0, bbOk ? 1 : 0);
         return true;
     }
@@ -4663,7 +4683,11 @@ static void MaintainNativeNonLethalForce(int pedCount, bool playerWanted, DWORD 
     for (int i = 0; i < pedCount; ++i) {
         const PedSnap& s = g_peds[i];
         if (s.isCop || !s.isAnyWanted) continue;
-        const bool isLethal = s.isArmedGun || s.isShooting || s.isDeadlyMelee || IsRecentGunman(s.handle, nowMs);
+        const bool isLethal = s.isArmedGun || s.isShooting || s.isDeadlyMelee ||
+                              IsRecentGunman(s.handle, nowMs) || (s.wantedLevel >= 3);
+        if (s.wantedLevel >= 3) {
+            Native_SetCanLawArrest(s.ref, false);
+        }
         if (isLethal) anyLethalActive = true;
         else if (s.hasWantedOrIncident && !s.isDownedNonLethal) anyNonLethalCandidate = true;
         SyncWantedCombatInfo(s, isLethal, nowMs);
@@ -4950,6 +4974,7 @@ static void TryStartEscortForNativelyCuffed(int pedCount, DWORD nowMs) {
     for (int si = 0; si < pedCount; ++si) {
         const PedSnap& sus = g_peds[si];
         if (sus.isCop || !sus.isCuffed || sus.inVehicle || sus.incapacitated) continue;
+        if (sus.wantedLevel >= 3) continue;
         if (IsEntityInAnySession(sus.ref, sus.handle)) continue;
         if (WasSuspectHandled(sus.handle, nowMs)) continue;
 
@@ -5322,7 +5347,7 @@ static uint64_t Hook_RaiseThreatState(void* inc, int newState) {
             auto fnResRaw = reinterpret_cast<void* (*)(uint32_t)>(g_gameBase + RVA_RESOLVE_PED_BY_RAW);
             void* susPedObj = fnResRaw(susHandle);
             if (susPedObj) {
-                isScriptPed = entity_script_guard::IsMissionOrPermanentPedDirect(reinterpret_cast<uintptr_t>(susPedObj));
+                isScriptPed = entity_script_guard::IsBlockedScriptPedDirect(reinterpret_cast<uintptr_t>(susPedObj), g_cfg.filterPop7Peds);
             }
         }
         if (!isLocal && !isScriptPed && susHandle != 0) {
@@ -5377,7 +5402,7 @@ static uint64_t Hook_ReportPedThreat(void* suspectPed, int reqState, uint8_t isC
         const uint32_t susHandle = *reinterpret_cast<const uint32_t*>(susAddr + 0x9C);
         const bool isLocal = (susHandle != 0 && g_fnIsLocalPlayer) ? (g_fnIsLocalPlayer(susHandle) != 0) : false;
         const bool isScriptPed = !IsOwnTestArrestHandle(susHandle) &&
-            entity_script_guard::IsMissionOrPermanentPedDirect(susAddr);
+            entity_script_guard::IsBlockedScriptPedDirect(susAddr, g_cfg.filterPop7Peds);
         if (!isLocal && !isScriptPed && susHandle != 0) {
             uintptr_t retAddr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
             uint32_t callerRva = static_cast<uint32_t>((retAddr >= g_gameBase) ? (retAddr - g_gameBase) : retAddr);
@@ -5763,14 +5788,14 @@ static bool BindGameAndViceHook() {
 
 static void ScriptMain() {
     LogMsg("ScriptMain v2.0.4 (ArrestNPC) started. enabled=%d maxArrests=%d detectR=%.1f "
-           "standoffMs=%d timeoutMs=%d searchCarR=%.1f backup=%d nativeAnim=%d animCapMs=%d pairWaitMs=%d startDist=%.2f allowClose=%d animHash=0x%08X spawnPed=%d testKey=%d(0x%02X) testNativeReport=%d",
+           "standoffMs=%d timeoutMs=%d searchCarR=%.1f backup=%d nativeAnim=%d animCapMs=%d pairWaitMs=%d startDist=%.2f allowClose=%d animHash=0x%08X spawnPed=%d testKey=%d(0x%02X) testNativeReport=%d filterPop7=%d",
            g_cfg.enabled ? 1 : 0, g_cfg.maxConcurrentArrests, g_cfg.copDetectRadius,
            g_cfg.standoffConfirmMs, g_cfg.arrestTimeoutMs, g_cfg.searchCruiserRadius,
            g_cfg.callBackupVehicle ? 1 : 0, g_cfg.useNativeArrestAnim ? 1 : 0,
            g_cfg.nativeArrestAnimCapMs, g_cfg.nativeArrestPairWaitMs, g_cfg.nativeArrestStartDist,
            g_cfg.allowCloseArrestFallback ? 1 : 0, g_cfg.nativeArrestHash,
            vh::spawnPed ? 1 : 0, g_cfg.testSpawnKeyEnabled ? 1 : 0, g_cfg.testSpawnKeyVk,
-           g_cfg.testSpawnUseNativeReportCrime ? 1 : 0);
+           g_cfg.testSpawnUseNativeReportCrime ? 1 : 0, g_cfg.filterPop7Peds ? 1 : 0);
     LogMsg("[NATIVE-NONLETHAL] nativeNonLethal=%d nativeTaskArrest=%d handToEscort=%d nonLethalR=%.0f",
            g_cfg.nativeNonLethalForce ? 1 : 0,
            g_cfg.nativeTaskArrestMode ? 1 : 0,
@@ -5976,7 +6001,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
         g_logCsInit = true;
         g_hModule = hModule;
         InitPathsAndConfig();
-        LogMsg("=== ArrestNPC v2.0.4 loaded ===");
+        LogMsg("=== ArrestNPC v2.0.5 loaded ===");
         LogMsg("INI: %s | LOG: %s", g_iniPath, g_logPath);
         if (BindGameAndViceHook()) {
             vh::scriptRegister(hModule, ScriptMain);
@@ -5992,7 +6017,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
         RemoveThreatStateHooks();
         RestoreArrestIsLocalPlayerPatches();
         if (g_logFile) {
-            LogMsg("=== ArrestNPC v2.0.4 unloaded ===");
+            LogMsg("=== ArrestNPC v2.0.5 unloaded ===");
             if (g_logCsInit) EnterCriticalSection(&g_logCs);
             if (g_logFile) {
                 fclose(g_logFile);
