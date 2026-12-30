@@ -30,15 +30,31 @@ struct RegionEntry {
 
 struct Cache {
     static constexpr int      kCapacity  = 128;
+    static constexpr int      kMruSlots  = 4;
     static constexpr DWORD    kRefreshMs = 120000u; // 120s per-entry TTL; amortized 1-entry eviction eliminates 30s VirtualQuery spikes
     static constexpr uint32_t kFreshMask = 0xFFu;   // check GetTickCount() at most once every 256 reads when BeginTick isn't called
     RegionEntry entries[kCapacity]{};
     int         count        = 0;
     int         nextEvict    = 0;
-    int         lastHit      = 0;
+    int         mru[kMruSlots] = {};
     int         scanCursor   = 0;
     DWORD       lastNowMs    = 0;
     uint32_t    checkCounter = 0;
+
+    inline void PromoteMru(int idx) {
+        if (mru[0] == idx) return;
+        int pos = kMruSlots - 1;
+        for (int k = 1; k < kMruSlots; ++k) {
+            if (mru[k] == idx) {
+                pos = k;
+                break;
+            }
+        }
+        for (int k = pos; k > 0; --k) {
+            mru[k] = mru[k - 1];
+        }
+        mru[0] = idx;
+    }
 
     inline void EvictOneExpired(DWORD now) {
         if (count <= 0) return;
@@ -49,10 +65,15 @@ struct Cache {
                 const int lastIdx = count - 1;
                 if (idx != lastIdx) {
                     entries[idx] = entries[lastIdx];
-                    if (lastHit == lastIdx) lastHit = idx;
+                    for (int k = 0; k < kMruSlots; ++k) {
+                        if (mru[k] == idx) mru[k] = 0;
+                        else if (mru[k] == lastIdx) mru[k] = idx;
+                    }
                 }
                 --count;
-                if (lastHit >= count) lastHit = 0;
+                for (int k = 0; k < kMruSlots; ++k) {
+                    if (mru[k] >= count) mru[k] = 0;
+                }
                 if (nextEvict >= count) nextEvict = 0;
                 scanCursor = (count > 0) ? (idx % count) : 0;
                 return;
@@ -64,7 +85,7 @@ struct Cache {
     inline void InvalidateAll() {
         count      = 0;
         nextEvict  = 0;
-        lastHit    = 0;
+        for (int k = 0; k < kMruSlots; ++k) mru[k] = 0;
         scanCursor = 0;
     }
 
@@ -89,18 +110,22 @@ struct Cache {
         EnsureFresh();
 
         const uintptr_t reqEnd = addr + size;
-        if (lastHit < count) {
-            const RegionEntry& e = entries[lastHit];
-            if (addr >= e.base && addr < e.end) {
-                if (reqEnd <= e.end) return !needWrite || e.writable;
-                if (outStraddled) *outStraddled = (!needWrite || e.writable);
-                return false;
+        for (int k = 0; k < kMruSlots; ++k) {
+            const int idx = mru[k];
+            if (idx < count) {
+                const RegionEntry& e = entries[idx];
+                if (addr >= e.base && addr < e.end) {
+                    if (k != 0) PromoteMru(idx);
+                    if (reqEnd <= e.end) return !needWrite || e.writable;
+                    if (outStraddled) *outStraddled = (!needWrite || e.writable);
+                    return false;
+                }
             }
         }
         for (int i = 0; i < count; ++i) {
             const RegionEntry& e = entries[i];
             if (addr >= e.base && addr < e.end) {
-                lastHit = i;
+                PromoteMru(i);
                 if (reqEnd <= e.end) return !needWrite || e.writable;
                 if (outStraddled) *outStraddled = (!needWrite || e.writable);
                 return false;
@@ -135,7 +160,7 @@ struct Cache {
             entries[slot] = RegionEntry{ regBase, regEnd, stamp, writable };
             nextEvict = (nextEvict + 1) % kCapacity;
         }
-        lastHit = slot;
+        PromoteMru(slot);
 
         if (needWrite && !writable) return false;
         if (reqEnd <= regEnd) return true;

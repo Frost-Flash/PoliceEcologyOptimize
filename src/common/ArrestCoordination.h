@@ -113,7 +113,7 @@ inline void Publish(const uint32_t* cops, int copCount,
         s->suspectHandles[i].store(h, std::memory_order_relaxed);
     }
 
-    s->lastHeartbeatMs.store(nowMs, std::memory_order_release);
+    s->lastHeartbeatMs.store((nCops > 0 || nSus > 0) ? nowMs : 0ULL, std::memory_order_release);
 }
 
 inline bool IsActiveSnapshot(const SharedState* s, uint64_t nowMs) {
@@ -136,6 +136,13 @@ inline bool IsCopOwned(uint32_t handle, uint64_t nowMs) {
         }
     }
     return false;
+}
+
+inline bool IsCopOwnedNow(uint32_t handle) {
+    if (handle == 0u) return false;
+    const SharedState* s = detail::g_shared.load(std::memory_order_acquire);
+    if (!s || s->lastHeartbeatMs.load(std::memory_order_acquire) == 0ULL) return false;
+    return IsCopOwned(handle, GetTickCount64());
 }
 
 inline bool IsSuspectOwned(uint32_t handle, uint64_t nowMs) {

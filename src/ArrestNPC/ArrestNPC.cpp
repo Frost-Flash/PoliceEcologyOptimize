@@ -20,6 +20,8 @@
 #include "../common/MissionGuard.h"
 #include "../common/NpcWantedReport.h"
 #include "../common/EntityScriptGuard.h"
+#include "../common/PeoSettingsCoord.h"
+#include "../common/SafeEntityRelease.h"
 
 // ============================================================================
 // Compile-time JOAAT Hash
@@ -236,7 +238,33 @@ static constexpr uint32_t DEADLY_MELEE_WEAPONS[12]             = {
     0xED6E6008u, 0xA17B7528u, 0x3DEF9F33u, 0x8A545EC9u
 };
 
-static constexpr uint64_t FALLBACK_COP_MODEL_KEY = 0x9A48388B0AD1E29FULL; // s_m_x_pg_policeambient_00
+static constexpr uint64_t N_GET_ENTITY_HEALTH                  = 0x158C3F087DC97878ULL; // h->i32
+static constexpr uint64_t N_GET_PED_MAX_HEALTH                 = 0x17CDB10CB8FF5BE9ULL; // h->i32
+static constexpr uint64_t N_SET_PED_MAX_HEALTH                 = 0xB0CBE62C0A09C873ULL; // h,i32->
+static constexpr uint64_t N_SET_ENTITY_MAX_HEALTH              = 0x7A68274AE9918309ULL; // h,i32->
+static constexpr uint64_t N_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER = 0xDC4745A9D456E737ULL; // h,f32->
+static constexpr uint64_t N_SET_PED_DIES_WHEN_INJURED          = 0x3AF3ADE13DC2D490ULL; // h,b->
+static constexpr uint64_t N_DISABLE_PED_INJURED_ON_GROUND_BEHAVIOUR = 0x31DD415D8CC3782BULL; // h->
+static constexpr uint64_t N_SET_PED_CAN_RAGDOLL                = 0xA95AB1D54ED7C88FULL; // h,b->
+static constexpr uint64_t N_SET_PED_TO_DISABLE_RAGDOLL         = 0xAA6EFD3E734DAAC3ULL; // h,b->
+static constexpr uint64_t N_SET_RAGDOLL_BLOCKING_FLAGS         = 0x988D727BD996A138ULL; // h,i32->
+static constexpr uint64_t N_SET_BLOCK_PED_REACTIONS            = 0xB60F8316E79B116DULL; // h,b->
+static constexpr uint64_t N_SET_PED_INFINITE_AMMO_ALL          = 0xB97496400434A90CULL; // h,b->
+static constexpr uint64_t N_SET_PED_INFINITE_AMMO_CLIP         = 0x494358BE0455E1F9ULL; // h,b->
+static constexpr uint64_t N_ADD_RELATIONSHIP_GROUP             = 0xD6A6DBC9C781CF9AULL; // u32,u32*->b
+static constexpr uint64_t N_SET_RELATIONSHIP_BETWEEN_GROUPS    = 0xC8A5C85240DA1476ULL; // i32,u32,u32->
+static constexpr uint64_t N_TASK_COMBAT_HATED_TARGETS          = 0x5D642A687E7D4A9EULL; // 10-slot
+static constexpr uint64_t N_VISE_GIVE_ITEM                     = 0x5649534547495631ULL; // VISEGIV1
+
+static constexpr uint32_t kTestAssaultRifles[6] = {
+    0x298D4E30u, // Duke 556
+    0x1CDD313Eu, // Hillinger Heathen
+    0x01B42DD9u, // Kozlov Hind
+    0x5DD5E66Du, // Kozlov KZ-59
+    0xB371B958u, // Vom Feuer VF-G1
+    0xE685E32Fu, // Hawk & Little Mediator
+};
+
 static constexpr uint32_t HASH_REL_CIVMALE = Joaat("CIVMALE");
 
 // Driving flags: obey traffic lights/lanes moderately (786603 = standard GTA normal driving)
@@ -280,6 +308,7 @@ namespace vh {
     using NativeExistsFn     = int (*)(uint64_t);
     using GetGameBaseFn      = uintptr_t (*)();
     using SpawnPedFn         = int (*)(uint64_t modelKey, const float* pos4, float heading, EntityRef* outPed);
+    using GiveItemFn         = int (*)(const EntityRef* ped, uint32_t itemKey, uint32_t count);
     using ShowNotifFn        = void (*)(const char* text);
 
     static ScriptRegisterFn   scriptRegister   = nullptr;
@@ -291,6 +320,7 @@ namespace vh {
     static NativeExistsFn     nativeExists     = nullptr;
     static GetGameBaseFn      getGameBase      = nullptr;
     static SpawnPedFn         spawnPed         = nullptr;
+    static GiveItemFn         giveItem         = nullptr;
     static ShowNotifFn        showNotification = nullptr;
 
     static bool Init() {
@@ -306,6 +336,7 @@ namespace vh {
         nativeExists     = reinterpret_cast<NativeExistsFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeExists")));
         getGameBase      = reinterpret_cast<GetGameBaseFn>(reinterpret_cast<void*>(GetProcAddress(h, "getGameBase")));
         spawnPed         = reinterpret_cast<SpawnPedFn>(reinterpret_cast<void*>(GetProcAddress(h, "spawnPed")));
+        giveItem         = reinterpret_cast<GiveItemFn>(reinterpret_cast<void*>(GetProcAddress(h, "giveItem")));
         showNotification = reinterpret_cast<ShowNotifFn>(reinterpret_cast<void*>(GetProcAddress(h, "showNotification")));
         return scriptRegister && scriptUnregister && scriptWait &&
                nativeInit && nativePush64 && nativeCall && getGameBase;
@@ -443,8 +474,8 @@ struct Config {
     bool  missionGuardEnabled    = true;    // suspend all ArrestNPC features while SET_MISSION_FLAG is active
     int   missionGuardResumeDelayMs = 2000;
     bool  filterPop7Peds         = false;   // 1=strictly skip popType==7 (POPTYPE_MISSION), 0=allow freeroam popType==7
-    bool  testSpawnKeyEnabled    = true;    // PageDown spawns wanted NPC + cop in front of player for testing
-    bool  testSpawnUseNativeReportCrime = false; // 0 = CCrimeReport (with initial dispatch voice + ped/veh desc), 1 = LAW::REPORT_CRIME
+    bool  testSpawnKeyEnabled    = true;    // PageDown spawns non-wanted armed rampage NPC for crime-report testing
+    bool  testSpawnUseNativeReportCrime = false; // legacy key kept for config compatibility
     int   testSpawnKeyVk         = VK_NEXT; // 0x22 = PageDown
     bool  debugLog               = true;
 };
@@ -458,7 +489,7 @@ static constexpr int kTestArrestWhitelistCap = 8;
 static std::atomic<uint32_t> g_testArrestHandles[kTestArrestWhitelistCap] = {};
 static int                   g_testArrestHandleNext = 0;
 
-static void RecordOwnTestArrestHandle(uint32_t handle) {
+[[maybe_unused]] static void RecordOwnTestArrestHandle(uint32_t handle) {
     if (handle == 0) return;
     for (int i = 0; i < kTestArrestWhitelistCap; ++i) {
         if (g_testArrestHandles[i].load(std::memory_order_relaxed) == handle) return;
@@ -555,7 +586,7 @@ static void InitPathsAndConfig() {
     g_cfg.nativeTaskArrestMode     = rdInt("native_task_arrest_mode", 1) != 0;
     g_cfg.nativeArrestHandToEscort = rdInt("native_arrest_hand_to_escort", 1) != 0;
     g_cfg.nativeNonLethalRadius    = rdFloat("native_nonlethal_radius", 80.0f);
-    g_cfg.missionGuardEnabled    = rdInt("mission_guard_enabled", 1) != 0;
+    g_cfg.missionGuardEnabled = rdInt("mission_guard_enabled", 1) != 0;
     g_cfg.missionGuardResumeDelayMs = rdInt("mission_guard_resume_delay_ms", 2000);
     g_cfg.filterPop7Peds         = rdInt("filter_pop7_peds", 0) != 0;
     g_cfg.testSpawnKeyEnabled    = rdInt("test_spawn_key_enabled", 1) != 0;
@@ -769,7 +800,7 @@ static inline void Native_SetModelAsNoLongerNeeded(uint64_t modelKey) {
     vh::nativeCall();
 }
 
-static bool EnsureModelLoaded(uint64_t modelKey, DWORD maxWaitMs, bool& outRequested) {
+[[maybe_unused]] static bool EnsureModelLoaded(uint64_t modelKey, DWORD maxWaitMs, bool& outRequested) {
     outRequested = false;
     if (modelKey == 0ULL) return false;
     if (Native_HasModelLoaded(modelKey)) return true;
@@ -977,16 +1008,24 @@ static inline void Native_SetPedConfigFlag(const EntityRef& ped, int flagId, boo
 
 static inline void Native_SetPedNoLongerNeeded(EntityRef ref) {
     if (!ref.valid()) return;
+    EntityRef copy = ref;
     vh::nativeInit(N_SET_PED_AS_NO_LONGER_NEEDED);
-    vh::nativePush64(reinterpret_cast<uint64_t>(&ref));
+    vh::nativePush64(reinterpret_cast<uint64_t>(&copy));
     vh::nativeCall();
+    if ((copy.lo | copy.hi) != 0ULL && g_buildVerified && g_gameBase > 0x10000ULL) {
+        safe_entity_release::ReleaseIfStillMission(g_gameBase, ref.lo, ref.hi);
+    }
 }
 
 static inline void Native_SetVehicleNoLongerNeeded(EntityRef ref) {
     if (!ref.valid()) return;
+    EntityRef copy = ref;
     vh::nativeInit(N_SET_VEHICLE_AS_NO_LONGER_NEEDED);
-    vh::nativePush64(reinterpret_cast<uint64_t>(&ref));
+    vh::nativePush64(reinterpret_cast<uint64_t>(&copy));
     vh::nativeCall();
+    if ((copy.lo | copy.hi) != 0ULL && g_buildVerified && g_gameBase > 0x10000ULL) {
+        safe_entity_release::ReleaseIfStillMission(g_gameBase, ref.lo, ref.hi);
+    }
 }
 
 static inline void Native_SetEnableHandcuffs(const EntityRef& ped, bool enable, bool p2 = false) {
@@ -1251,6 +1290,155 @@ static inline void Native_SetEntityHealth(const EntityRef& e, int32_t hp) {
     vh::nativeCall();
 }
 
+static inline int32_t Native_GetEntityHealth(const EntityRef& e) {
+    if (!e.valid() || !IsNativeAvailable(N_GET_ENTITY_HEALTH)) return 0;
+    return CallIntE(N_GET_ENTITY_HEALTH, e);
+}
+
+static inline int32_t Native_GetPedMaxHealth(const EntityRef& ped) {
+    if (!ped.valid() || !IsNativeAvailable(N_GET_PED_MAX_HEALTH)) return 0;
+    return CallIntE(N_GET_PED_MAX_HEALTH, ped);
+}
+
+[[maybe_unused]] static inline void Native_SetPedMaxHealth(const EntityRef& ped, int32_t maxHp) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_MAX_HEALTH)) return;
+    vh::nativeInit(N_SET_PED_MAX_HEALTH);
+    PushEntity(ped);
+    PushInt(maxHp);
+    vh::nativeCall();
+}
+
+[[maybe_unused]] static inline void Native_SetEntityMaxHealth(const EntityRef& e, int32_t maxHp) {
+    if (!e.valid() || !IsNativeAvailable(N_SET_ENTITY_MAX_HEALTH)) return;
+    vh::nativeInit(N_SET_ENTITY_MAX_HEALTH);
+    PushEntity(e);
+    PushInt(maxHp);
+    vh::nativeCall();
+}
+
+static inline void Native_SetPedHeadshotDamageMultiplier(const EntityRef& ped, float mult) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER)) return;
+    vh::nativeInit(N_SET_PED_HEADSHOT_DAMAGE_MULTIPLIER);
+    PushEntity(ped);
+    PushFloat(mult);
+    vh::nativeCall();
+}
+
+[[maybe_unused]] static inline void Native_SetPedDiesWhenInjured(const EntityRef& ped, bool dies) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_DIES_WHEN_INJURED)) return;
+    vh::nativeInit(N_SET_PED_DIES_WHEN_INJURED);
+    PushEntity(ped);
+    vh::nativePush64(dies ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+
+static inline void Native_DisablePedInjuredOnGroundBehaviour(const EntityRef& ped) {
+    if (!ped.valid() || !IsNativeAvailable(N_DISABLE_PED_INJURED_ON_GROUND_BEHAVIOUR)) return;
+    vh::nativeInit(N_DISABLE_PED_INJURED_ON_GROUND_BEHAVIOUR);
+    PushEntity(ped);
+    vh::nativeCall();
+}
+
+static inline void Native_SetPedCanRagdoll(const EntityRef& ped, bool canRagdoll) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_CAN_RAGDOLL)) return;
+    vh::nativeInit(N_SET_PED_CAN_RAGDOLL);
+    PushEntity(ped);
+    vh::nativePush64(canRagdoll ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+
+static inline void Native_SetPedToDisableRagdoll(const EntityRef& ped, bool disable) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_TO_DISABLE_RAGDOLL)) return;
+    vh::nativeInit(N_SET_PED_TO_DISABLE_RAGDOLL);
+    PushEntity(ped);
+    vh::nativePush64(disable ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+
+static inline void Native_SetRagdollBlockingFlags(const EntityRef& ped, int32_t flags) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_RAGDOLL_BLOCKING_FLAGS)) return;
+    vh::nativeInit(N_SET_RAGDOLL_BLOCKING_FLAGS);
+    PushEntity(ped);
+    PushInt(flags);
+    vh::nativeCall();
+}
+
+[[maybe_unused]] static inline void Native_SetBlockPedReactions(const EntityRef& ped, bool block) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_BLOCK_PED_REACTIONS)) return;
+    vh::nativeInit(N_SET_BLOCK_PED_REACTIONS);
+    PushEntity(ped);
+    vh::nativePush64(block ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+
+static inline void Native_SetPedInfiniteAmmoAll(const EntityRef& ped, bool enable) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_INFINITE_AMMO_ALL)) return;
+    vh::nativeInit(N_SET_PED_INFINITE_AMMO_ALL);
+    PushEntity(ped);
+    vh::nativePush64(enable ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+
+static inline void Native_SetPedInfiniteAmmoClip(const EntityRef& ped, bool enable) {
+    if (!ped.valid() || !IsNativeAvailable(N_SET_PED_INFINITE_AMMO_CLIP)) return;
+    vh::nativeInit(N_SET_PED_INFINITE_AMMO_CLIP);
+    PushEntity(ped);
+    vh::nativePush64(enable ? 1ULL : 0ULL);
+    vh::nativeCall();
+}
+
+static inline bool Native_AddRelationshipGroup(uint32_t nameHash, uint32_t* outHash) {
+    if (!outHash || !IsNativeAvailable(N_ADD_RELATIONSHIP_GROUP)) return false;
+    vh::nativeInit(N_ADD_RELATIONSHIP_GROUP);
+    vh::nativePush64(static_cast<uint64_t>(nameHash));
+    vh::nativePush64(reinterpret_cast<uint64_t>(outHash));
+    uint64_t* r = vh::nativeCall();
+    return r && (static_cast<int32_t>(r[0]) != 0);
+}
+
+static inline void Native_SetRelationshipBetweenGroups(int rel, uint32_t g1, uint32_t g2) {
+    if (!IsNativeAvailable(N_SET_RELATIONSHIP_BETWEEN_GROUPS)) return;
+    vh::nativeInit(N_SET_RELATIONSHIP_BETWEEN_GROUPS);
+    PushInt(rel);
+    vh::nativePush64(static_cast<uint64_t>(g1));
+    vh::nativePush64(static_cast<uint64_t>(g2));
+    vh::nativeCall();
+}
+
+static inline void Native_TaskCombatHatedTargets(const EntityRef& ped, float radius) {
+    if (!ped.valid() || !IsNativeAvailable(N_TASK_COMBAT_HATED_TARGETS)) return;
+    vh::nativeInit(N_TASK_COMBAT_HATED_TARGETS);
+    PushEntity(ped);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(0ULL);
+    PushFloat(radius);
+    vh::nativePush64(0xFFFFFFFFULL);
+    vh::nativePush64(0ULL);
+    vh::nativePush64(1ULL);
+    vh::nativePush64(0ULL);
+    PushFloat(-1.0f);
+    vh::nativeCall();
+}
+
+static inline bool GiveWeaponViaVise(const EntityRef& ped, uint32_t weaponHash, uint32_t ammoCount) {
+    if (!ped.valid() || weaponHash == 0u) return false;
+    bool ok = false;
+    if (vh::giveItem) {
+        EntityRef copy = ped;
+        ok = (vh::giveItem(&copy, weaponHash, ammoCount) != 0);
+    } else if (IsNativeAvailable(N_VISE_GIVE_ITEM)) {
+        vh::nativeInit(N_VISE_GIVE_ITEM);
+        PushEntity(ped);
+        vh::nativePush64(static_cast<uint64_t>(weaponHash));
+        vh::nativePush64(static_cast<uint64_t>(ammoCount));
+        vh::nativePush64(2ULL);
+        vh::nativeCall();
+        ok = true;
+    }
+    Native_SetCurrentPedWeapon(ped, weaponHash, true);
+    return ok;
+}
+
 static void MakeVirtualAnchorStealth(const EntityRef& e, bool invincible = true) {
     if (!e.valid() || !CallBoolE(N_DOES_ENTITY_EXIST, e)) return;
 
@@ -1318,6 +1506,9 @@ static void DestroyVirtualAnchor(EntityRef& e) {
             vh::nativeInit(N_DELETE_ENTITY);
             vh::nativePush64(reinterpret_cast<uint64_t>(&tmp2));
             vh::nativeCall();
+        }
+        if (CallBoolE(N_DOES_ENTITY_EXIST, e) && g_buildVerified && g_gameBase > 0x10000ULL) {
+            safe_entity_release::ReleaseIfStillMission(g_gameBase, e.lo, e.hi);
         }
     }
     e = EntityRef{0, 0};
@@ -1582,8 +1773,8 @@ static bool IsPedLethallyDown(const EntityRef& ref, uint32_t pedHandle = 0) {
 static bool IsPedNonLethalDown(const EntityRef& ref, uint32_t pedHandle = 0) {
     if (!IsEntityAlivePed(ref)) return false;
     if (IsPedLethallyDown(ref, pedHandle)) return false;
-    return CallBoolE(N_IS_PED_RAGDOLL, ref) ||
-           CallBoolE(N_WAS_PED_KNOCKED_OUT, ref) ||
+    // Root rule: plain ragdoll must NEVER be treated as a knockout that clears wanted.
+    return CallBoolE(N_WAS_PED_KNOCKED_OUT, ref) ||
            CallBoolEI(N_IS_PED_BEING_STUNNED, ref, 0) ||
            CallBoolEI(N_GET_IS_TASK_ACTIVE, ref, TASK_ID_KNOCKED_OUT);
 }
@@ -2692,21 +2883,21 @@ static void TickMedGuards(const Vec3& playerPos, int pedCount, DWORD nowMs) {
         mg.lastSusPos = Native_GetEntityCoords(mg.suspectRef);
 
         if (Dist(mg.lastSusPos, playerPos) > 120.0f || elapsed >= MED_GUARD_MAX_DURATION_MS) {
-            ReleaseMedGuardCleanly(mg, "timeout_or_far", true);
+            ReleaseMedGuardCleanly(mg, "timeout_or_far", mg.usedAnchorFallback);
             continue;
         }
 
         // Target loaded into ambulance (or any vehicle) -> medical transport underway, release guards naturally.
         const bool susInVeh = CallBoolEI(N_IS_PED_IN_ANY_VEHICLE, mg.suspectRef, 0);
         if (susInVeh) {
-            ReleaseMedGuardCleanly(mg, "suspect_loaded_in_vehicle", true);
+            ReleaseMedGuardCleanly(mg, "suspect_loaded_in_vehicle", mg.usedAnchorFallback);
             continue;
         }
 
         // Target moved >8m away from original downed spot (carried/revived & walked away).
         const float distFromOrigin = Dist(mg.lastSusPos, mg.initialSusPos);
         if (elapsed >= 3000u && distFromOrigin > 8.0f) {
-            ReleaseMedGuardCleanly(mg, "suspect_moved_away", true);
+            ReleaseMedGuardCleanly(mg, "suspect_moved_away", mg.usedAnchorFallback);
             continue;
         }
 
@@ -2813,30 +3004,24 @@ static void TickMedGuards(const Vec3& playerPos, int pedCount, DWORD nowMs) {
     }
 }
 
+static bool IsActiveRampageTestNpc(uint32_t handle);
+
 static bool TryStartNewMedGuard(int pedCount, DWORD nowMs) {
     bool startedAny = false;
     for (int si = 0; si < pedCount; ++si) {
         const PedSnap& sus = g_peds[si];
         if (sus.isCop || sus.inVehicle || sus.isCuffed || sus.incapacitated) continue;
-        if (!sus.isDownedNonLethal) continue;
+        // Root rule: plain ragdoll must NEVER clear wanted or start medical guard.
+        // Only genuine knockout / taser stun (isStunnedOrKO) qualifies.
+        if (!sus.isStunnedOrKO) continue;
+        if (sus.isArmedGun || sus.isDeadlyMelee || sus.isShooting ||
+            sus.wantedLevel >= 3 || IsRecentGunman(sus.handle, nowMs) ||
+            IsActiveRampageTestNpc(sus.handle)) {
+            continue;
+        }
         if (WasSuspectHandled(sus.handle, nowMs)) continue;
         if (IsEntityInAnySession(sus.ref, sus.handle)) continue;
         if (!sus.isAnyWanted && !IsRecentWanted(sus.handle, nowMs)) continue;
-
-        // Confirm tased/KO'd or ragdolled by cop
-        bool qualify = sus.isStunnedOrKO;
-        if (!qualify) {
-            for (int ci = 0; ci < pedCount; ++ci) {
-                const PedSnap& c = g_peds[ci];
-                if (!c.isCop) continue;
-                if (DistSq(c.pos, sus.pos) <= 25.0f * 25.0f &&
-                    Native_HasEntityBeenDamagedByEntity(sus.ref, c.ref)) {
-                    qualify = true;
-                    break;
-                }
-            }
-        }
-        if (!qualify) continue;
 
         if (StartMedGuardForSuspect(sus.ref, sus.handle, sus.pos, pedCount, nowMs)) {
             startedAny = true;
@@ -3405,7 +3590,8 @@ static bool RequestDispatchedPoliceCruiser(ArrestSession& s, const Vec3& copPos,
 // ============================================================================
 // Ped Pool Scan & Session Maintenance
 // ============================================================================
-static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, uintptr_t playerVt, DWORD nowMs) {
+static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, uintptr_t playerVt,
+                    DWORD nowMs, bool forceResolveCops) {
     if (!g_buildVerified || !g_fnBuildRef) return 0;
 
     uintptr_t poolPtr = 0, base = 0, flagsPtr = 0;
@@ -3434,7 +3620,65 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
     }
     const uint32_t playerRelGrp = playerRef.valid() ? CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, playerRef) : 0u;
 
+    static DWORD s_lastWantedOrSessionMs = 0;
+    const bool needCopVehScan = (ActiveSessionCount() > 0) ||
+                                (s_lastWantedOrSessionMs != 0 && (nowMs - s_lastWantedOrSessionMs) <= 5000u);
+    struct DeferredCop {
+        uintptr_t pedObj;
+        uint32_t  handle;
+        bool      isScriptPed;
+        bool      isOwnTestPed;
+    };
+    DeferredCop deferredCops[MAX_PEDS];
+    int deferredCopCount = 0;
+    bool needCopsNow = forceResolveCops;
+
     int found = 0;
+    auto resolveCop = [&](uintptr_t pedObj, uint32_t handle, bool isScriptPed, bool isOwnTestPed) {
+        if (found >= MAX_PEDS) return;
+        EntityRef ref{0, 0};
+        g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+        if (!ref.valid() || ref == playerRef) return;
+        if (secondaryRef.valid() && ref == secondaryRef) return;
+        if (!CallBoolE(N_DOES_ENTITY_EXIST, ref)) return;
+        if (CallBoolEI(N_IS_PED_DEAD_OR_DYING, ref, 0)) return;
+        if (CallBoolE(N_IS_PED_A_PLAYER, ref)) return;
+        if (playerRef.valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerRef, ref)) return;
+        if (playerRelGrp != 0u && CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref) == playerRelGrp) return;
+        if (!isOwnTestPed && (isScriptPed || entity_script_guard::IsScriptLockedPed(g_gameBase, handle))) return;
+
+        bool inVeh = Native_IsPedInAnyVehicle(ref, false);
+        if (inVeh && needCopVehScan) {
+            EntityRef vRef = Native_GetVehiclePedIsIn(ref, false);
+            if (IsPoliceCruiser4Door(vRef, false)) {
+                int seat = -2;
+                if (Native_GetPedInVehicleSeat(vRef, -1) == ref) seat = -1;
+                else if (Native_GetPedInVehicleSeat(vRef, 0) == ref) seat = 0;
+                uint32_t vHandle = ResolveVehicleHandle(vRef);
+                RecordCopVehicle(handle, vRef, vHandle, seat, nowMs);
+            }
+        }
+        bool shooting = g_cfg.debugLog ? CallBoolE(N_IS_PED_SHOOTING, ref) : false;
+
+        PedSnap& p = g_peds[found++];
+        p.obj                 = pedObj;
+        p.handle              = handle;
+        p.ref                 = ref;
+        p.pos                 = Native_GetEntityCoords(ref);
+        p.isCop               = true;
+        p.inVehicle           = inVeh;
+        p.isArmedGun          = false;
+        p.isDeadlyMelee       = false;
+        p.isShooting          = shooting;
+        p.wantedLevel         = 0;
+        p.isAnyWanted         = false;
+        p.hasWantedOrIncident = false;
+        p.isCuffed            = false;
+        p.incapacitated       = false;
+        p.isDownedNonLethal   = false;
+        p.isStunnedOrKO       = false;
+    };
+
     for (uint32_t i = 0; i < count && found < MAX_PEDS; ++i) {
         if (flagsPtr > 0x10000 && mask != 0) {
             uint32_t fl = 0;
@@ -3477,6 +3721,17 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
             }
         }
 
+        if (preCop && !needCopsNow) {
+            if (deferredCopCount < MAX_PEDS) {
+                deferredCops[deferredCopCount++] = DeferredCop{ pedObj, handle, isScriptPed, isOwnTestPed };
+            }
+            continue;
+        }
+        if (preCop) {
+            resolveCop(pedObj, handle, isScriptPed, isOwnTestPed);
+            continue;
+        }
+
         EntityRef ref{0, 0};
         g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
         if (!ref.valid() || ref == playerRef) continue;
@@ -3487,14 +3742,11 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         if (playerRef.valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerRef, ref)) continue;
         if (playerRelGrp != 0u && CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref) == playerRelGrp) continue;
 
-        bool isCop = preCop || IsPedACopFast(handle, ref);
+        bool isCop = IsPedACopFast(handle, ref);
         if (isCop && !isOwnTestPed && (isScriptPed || entity_script_guard::IsScriptLockedPed(g_gameBase, handle))) continue;
         if (!isCop && !CallBoolE(N_IS_PED_HUMAN, ref)) continue;
 
         bool inVeh = Native_IsPedInAnyVehicle(ref, false);
-        static DWORD s_lastWantedOrSessionMs = 0;
-        const bool needCopVehScan = (ActiveSessionCount() > 0) ||
-                                    (s_lastWantedOrSessionMs != 0 && (nowMs - s_lastWantedOrSessionMs) <= 5000u);
         if (isCop && inVeh && needCopVehScan) {
             EntityRef vRef = Native_GetVehiclePedIsIn(ref, false);
             if (IsPoliceCruiser4Door(vRef, false)) {
@@ -3545,6 +3797,7 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
             }
             const bool arrestableStars = (wantedLevel >= 1 && wantedLevel <= 2);
             wantedOrInc = isAnyWanted && arrestableStars && !armedGun && !shooting && !deadlyMelee;
+            needCopsNow = true;
         }
 
         PedSnap& p = g_peds[found++];
@@ -3564,6 +3817,13 @@ static int ScanPeds(const EntityRef& playerRef, const EntityRef& secondaryRef, u
         p.incapacitated       = incapacitated;
         p.isDownedNonLethal   = downedNonLethal;
         p.isStunnedOrKO       = stunnedOrKO;
+    }
+
+    if (needCopsNow && deferredCopCount > 0) {
+        for (int ci = 0; ci < deferredCopCount && found < MAX_PEDS; ++ci) {
+            const DeferredCop& dc = deferredCops[ci];
+            resolveCop(dc.pedObj, dc.handle, dc.isScriptPed, dc.isOwnTestPed);
+        }
     }
     return found;
 }
@@ -5810,9 +6070,47 @@ static void TryStartEscortForNativelyCuffed(int pedCount, DWORD nowMs) {
     }
 }
 
+// Rampage Crime-Report Test NPC State
+static constexpr int MAX_RAMPAGE_TEST_NPCS = 4;
+struct RampageTestNpc {
+    bool      active = false;
+    bool      invincible = false;
+    EntityRef ref{0, 0};
+    uint32_t  handle = 0;
+    uint32_t  weaponHash = 0;
+    DWORD     lastMaintainMs = 0;
+    DWORD     lastHpLogMs = 0;
+};
+static RampageTestNpc g_rampageNpcs[MAX_RAMPAGE_TEST_NPCS];
+static uint32_t       g_rampageRelGroup = 0u;
+static bool           g_rampageStockInit = false;
+static uint32_t       g_rampageHatedGroups[64] = {};
+static int            g_rampageHatedCount = 0;
+
+static bool IsActiveRampageTestNpc(uint32_t handle) {
+    if (handle == 0u) return false;
+    for (int i = 0; i < MAX_RAMPAGE_TEST_NPCS; ++i) {
+        if (g_rampageNpcs[i].active && g_rampageNpcs[i].handle == handle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ResetRampageTestNpcs() {
+    for (int i = 0; i < MAX_RAMPAGE_TEST_NPCS; ++i) {
+        if (g_rampageNpcs[i].active && g_rampageNpcs[i].invincible &&
+            g_rampageNpcs[i].ref.valid() && CallBoolE(N_DOES_ENTITY_EXIST, g_rampageNpcs[i].ref)) {
+            Native_SetEntityInvincible(g_rampageNpcs[i].ref, false);
+        }
+        g_rampageNpcs[i] = RampageTestNpc{};
+    }
+}
+
 // Mission guard: drop all cross-tick memories so resuming after a mission starts fresh.
 static void ResetMissionTransientState() {
     ClearAllNonLethalOverrides();
+    ResetRampageTestNpcs();
     for (int i = 0; i < MAX_HANDLED; ++i) g_handledSuspects[i] = HandledSuspect{};
     g_handledCursor = 0;
     for (int i = 0; i < MAX_STANDOFFS; ++i) g_standoffs[i] = StandoffEntry{};
@@ -6171,7 +6469,8 @@ static uint64_t Hook_RaiseThreatState(void* inc, int newState) {
 
 static uint64_t Hook_ReportPedThreat(void* suspectPed, int reqState, uint8_t isCop, void* witnessPed, uint8_t forceNoClamp) {
     g_threatHookActive.fetch_add(1, std::memory_order_acq_rel);
-    if (!g_shutdown.load(std::memory_order_acquire) &&
+    if (g_cfg.debugLog && g_logFile &&
+        !g_shutdown.load(std::memory_order_acquire) &&
         !g_missionSuspended.load(std::memory_order_acquire) &&
         suspectPed && reinterpret_cast<uintptr_t>(suspectPed) > 0x10000) {
         const uintptr_t susAddr = reinterpret_cast<uintptr_t>(suspectPed);
@@ -6324,22 +6623,320 @@ static void RemoveThreatStateHooks() {
     }
 }
 
-static npc_wanted_report::Api MakeNpcWantedReportApi() {
-    npc_wanted_report::Api api{};
-    api.reportInit     = g_fnReportInit;
-    api.reportSetup    = g_fnReportSetup;
-    api.crimeDescHash  = g_fnCrimeDescHash;
-    api.threshold      = g_fnThreshold;
-    api.capturePedDesc = g_fnCapturePedDesc;
-    api.captureVehDesc = g_fnCaptureVehDesc;
-    api.reportFin      = g_fnReportFin;
-    api.reportCrime    = g_fnReportCrime;
-    return api;
+static bool IsGroupInRampageHatedList(uint32_t grp) {
+    for (int i = 0; i < g_rampageHatedCount; ++i) {
+        if (g_rampageHatedGroups[i] == grp) return true;
+    }
+    return false;
 }
 
-static void SpawnFootArrestTestPair(const EntityRef& playerRef, const Vec3& playerPos, int pedCount, DWORD /*nowMs*/) {
+static void EnsureRampageRelGroup(const EntityRef& playerRef, const EntityRef& secondaryRef) {
+    const uint32_t wantedHash = Joaat("PEO_TEST_RAMPAGE");
+    if (g_rampageRelGroup == 0u) {
+        uint32_t created = 0u;
+        if (Native_AddRelationshipGroup(wantedHash, &created) && created != 0u) {
+            g_rampageRelGroup = created;
+        } else {
+            g_rampageRelGroup = wantedHash;
+        }
+    }
+
+    const uint32_t playerRel = CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, playerRef);
+    const uint32_t secRel = secondaryRef.valid() ? CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, secondaryRef) : 0u;
+    const uint32_t stockPlayer = Joaat("PLAYER");
+
+    // Self & Player groups: Respect (1) in both directions so the NPC NEVER attacks the player.
+    Native_SetRelationshipBetweenGroups(1, g_rampageRelGroup, g_rampageRelGroup);
+    if (playerRel != 0u && playerRel != g_rampageRelGroup) {
+        Native_SetRelationshipBetweenGroups(1, g_rampageRelGroup, playerRel);
+        Native_SetRelationshipBetweenGroups(1, playerRel, g_rampageRelGroup);
+    }
+    if (secRel != 0u && secRel != g_rampageRelGroup && secRel != playerRel) {
+        Native_SetRelationshipBetweenGroups(1, g_rampageRelGroup, secRel);
+        Native_SetRelationshipBetweenGroups(1, secRel, g_rampageRelGroup);
+    }
+    if (stockPlayer != g_rampageRelGroup) {
+        Native_SetRelationshipBetweenGroups(1, g_rampageRelGroup, stockPlayer);
+        Native_SetRelationshipBetweenGroups(1, stockPlayer, g_rampageRelGroup);
+    }
+
+    if (!g_rampageStockInit) {
+        g_rampageStockInit = true;
+        static constexpr uint32_t kStockNonPlayerGroups[] = {
+            Joaat("CIVMALE"),
+            Joaat("CIVFEMALE"),
+            Joaat("COP"),
+            Joaat("SECURITY_GUARD"),
+            Joaat("PRIVATE_SECURITY"),
+            Joaat("ARMY"),
+            Joaat("MEDIC"),
+            Joaat("FIREMAN"),
+            Joaat("DEALER"),
+            Joaat("NO_RELATIONSHIP"),
+            Joaat("HATES_PLAYER"),
+            Joaat("SPECIAL"),
+            Joaat("AGGRESSIVE_INVESTIGATE"),
+            Joaat("PRISONER"),
+            Joaat("BUM"),
+            Joaat("GANG_1"),
+            Joaat("GANG_2"),
+            Joaat("GANG_3"),
+            Joaat("GANG_4"),
+            Joaat("GANG_5"),
+            Joaat("GANG_6"),
+            Joaat("GANG_7"),
+            Joaat("GANG_8"),
+            Joaat("GANG_9"),
+            Joaat("GANG_10"),
+            Joaat("AMBIENT_GANG_LOST"),
+            Joaat("AMBIENT_GANG_MEXICAN"),
+            Joaat("AMBIENT_GANG_FAMILY"),
+            Joaat("AMBIENT_GANG_BALLAS"),
+            Joaat("AMBIENT_GANG_MARABUNTE"),
+            Joaat("AMBIENT_GANG_CULT"),
+            Joaat("AMBIENT_GANG_SALVA"),
+            Joaat("AMBIENT_GANG_WEICHENG"),
+            Joaat("AMBIENT_GANG_HILLBILLY"),
+        };
+        for (uint32_t g : kStockNonPlayerGroups) {
+            if (g == 0u || g == g_rampageRelGroup || g == playerRel || g == secRel || g == stockPlayer) continue;
+            Native_SetRelationshipBetweenGroups(5, g_rampageRelGroup, g);
+            if (g_rampageHatedCount < 64 && !IsGroupInRampageHatedList(g)) {
+                g_rampageHatedGroups[g_rampageHatedCount++] = g;
+            }
+        }
+    }
+}
+
+static uint64_t PickRandomNearbyAmbientPedModel(const EntityRef& playerRef, const EntityRef& secondaryRef,
+                                              uintptr_t playerVt, uint32_t rngSeed) {
+    if (!g_buildVerified || !g_fnBuildRef) return 0ULL;
+    uintptr_t poolPtr = 0, base = 0, flagsPtr = 0;
+    uint32_t  stride = 0, count = 0, mask = 0;
+    if (!SafeRead(g_gameBase + RVA_PED_POOL, &poolPtr) || poolPtr <= 0x10000) return 0ULL;
+    SafeRead(poolPtr + 0x00, &base);
+    SafeRead(poolPtr + 0x08, &stride);
+    SafeRead(poolPtr + 0x0C, &count);
+    SafeRead(poolPtr + 0x28, &flagsPtr);
+    SafeRead(poolPtr + 0x30, &mask);
+    if (base <= 0x10000 || stride < 0x100 || count == 0 || count > 4096) return 0ULL;
+
+    uintptr_t playerObj = 0, secondaryObj = 0;
+    if (g_fnResolve) {
+        if (playerRef.valid()) { EntityRef pr = playerRef; playerObj = reinterpret_cast<uintptr_t>(g_fnResolve(&pr)); }
+        if (secondaryRef.valid()) { EntityRef sr = secondaryRef; secondaryObj = reinterpret_cast<uintptr_t>(g_fnResolve(&sr)); }
+    }
+
+    uint64_t onFootModels[64] = {};
+    int onFootCount = 0;
+    uint64_t anyModels[64] = {};
+    int anyCount = 0;
+
+    for (uint32_t i = 0; i < count && (onFootCount < 64 || anyCount < 64); ++i) {
+        if (flagsPtr > 0x10000 && mask != 0) {
+            uint32_t fl = 0;
+            if (!SafeRead(flagsPtr + static_cast<uintptr_t>(i) * 4, &fl)) continue;
+            if ((fl & mask) != mask) continue;
+        }
+        uintptr_t pedObj = base + static_cast<uintptr_t>(i) * stride;
+        if (playerVt != 0) {
+            uintptr_t vt = 0;
+            if (!SafeRead(pedObj, &vt) || vt != playerVt) continue;
+        } else {
+            uint8_t etype = 0;
+            if (!SafeRead(pedObj + 0x30, &etype) || etype != 3) continue;
+        }
+        if (playerObj != 0 && pedObj == playerObj) continue;
+        if (secondaryObj != 0 && pedObj == secondaryObj) continue;
+
+        uint32_t handle = 0;
+        if (!SafeRead(pedObj + 0x9C, &handle) || handle == 0) continue;
+        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
+        if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
+        if (IsActiveRampageTestNpc(handle)) continue;
+
+        EntityRef ref{0, 0};
+        g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+        if (!ref.valid() || ref == playerRef || (secondaryRef.valid() && ref == secondaryRef)) continue;
+        if (!CallBoolE(N_DOES_ENTITY_EXIST, ref) || CallBoolEI(N_IS_PED_DEAD_OR_DYING, ref, 0)) continue;
+        if (CallBoolE(N_IS_PED_A_PLAYER, ref)) continue;
+        if (IsPedACopFast(handle, ref)) continue;
+        if (!CallBoolE(N_IS_PED_HUMAN, ref)) continue;
+
+        const uint64_t model = CallU64E(N_GET_ENTITY_MODEL, ref);
+        if (model == 0ULL) continue;
+        if (anyCount < 64) anyModels[anyCount++] = model;
+        if (!Native_IsPedInAnyVehicle(ref, false) && onFootCount < 64) {
+            onFootModels[onFootCount++] = model;
+        }
+    }
+
+    if (onFootCount > 0) {
+        return onFootModels[rngSeed % static_cast<uint32_t>(onFootCount)];
+    }
+    if (anyCount > 0) {
+        return anyModels[rngSeed % static_cast<uint32_t>(anyCount)];
+    }
+    return 0ULL;
+}
+
+static void SyncRampageHateAgainstNearbyPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef,
+                                                uintptr_t playerVt) {
+    EnsureRampageRelGroup(playerRef, secondaryRef);
+    if (!g_buildVerified || !g_fnBuildRef) return;
+    uintptr_t poolPtr = 0, base = 0, flagsPtr = 0;
+    uint32_t  stride = 0, count = 0, mask = 0;
+    if (!SafeRead(g_gameBase + RVA_PED_POOL, &poolPtr) || poolPtr <= 0x10000) return;
+    SafeRead(poolPtr + 0x00, &base);
+    SafeRead(poolPtr + 0x08, &stride);
+    SafeRead(poolPtr + 0x0C, &count);
+    SafeRead(poolPtr + 0x28, &flagsPtr);
+    SafeRead(poolPtr + 0x30, &mask);
+    if (base <= 0x10000 || stride < 0x100 || count == 0 || count > 4096) return;
+
+    uintptr_t playerObj = 0, secondaryObj = 0;
+    if (g_fnResolve) {
+        if (playerRef.valid()) { EntityRef pr = playerRef; playerObj = reinterpret_cast<uintptr_t>(g_fnResolve(&pr)); }
+        if (secondaryRef.valid()) { EntityRef sr = secondaryRef; secondaryObj = reinterpret_cast<uintptr_t>(g_fnResolve(&sr)); }
+    }
+
+    const uint32_t playerRel = CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, playerRef);
+    const uint32_t secRel = secondaryRef.valid() ? CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, secondaryRef) : 0u;
+    const uint32_t stockPlayer = Joaat("PLAYER");
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (flagsPtr > 0x10000 && mask != 0) {
+            uint32_t fl = 0;
+            if (!SafeRead(flagsPtr + static_cast<uintptr_t>(i) * 4, &fl)) continue;
+            if ((fl & mask) != mask) continue;
+        }
+        uintptr_t pedObj = base + static_cast<uintptr_t>(i) * stride;
+        if (playerVt != 0) {
+            uintptr_t vt = 0;
+            if (!SafeRead(pedObj, &vt) || vt != playerVt) continue;
+        } else {
+            uint8_t etype = 0;
+            if (!SafeRead(pedObj + 0x30, &etype) || etype != 3) continue;
+        }
+        if (playerObj != 0 && pedObj == playerObj) continue;
+        if (secondaryObj != 0 && pedObj == secondaryObj) continue;
+
+        uint32_t handle = 0;
+        if (!SafeRead(pedObj + 0x9C, &handle) || handle == 0) continue;
+        if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
+        if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
+
+        EntityRef ref{0, 0};
+        g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
+        if (!ref.valid() || ref == playerRef || (secondaryRef.valid() && ref == secondaryRef)) continue;
+        if (!CallBoolE(N_DOES_ENTITY_EXIST, ref) || CallBoolEI(N_IS_PED_DEAD_OR_DYING, ref, 0)) continue;
+
+        const uint32_t grp = CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, ref);
+        if (grp == 0u || grp == g_rampageRelGroup || grp == playerRel || grp == secRel || grp == stockPlayer) {
+            continue;
+        }
+        if (!IsGroupInRampageHatedList(grp)) {
+            Native_SetRelationshipBetweenGroups(5, g_rampageRelGroup, grp);
+            if (g_rampageHatedCount < 64) {
+                g_rampageHatedGroups[g_rampageHatedCount++] = grp;
+            }
+        }
+    }
+}
+
+static constexpr int PCF_NO_CRITICAL_HITS = 209;
+static constexpr int32_t RAMPAGE_RAGDOLL_BLOCK_FLAGS = 0x43F;
+
+static void ApplyRampageCombatProfile(const EntityRef& npcRef, uint32_t rifleHash) {
+    if (!npcRef.valid()) return;
+    if (g_rampageRelGroup != 0u) {
+        Native_SetPedRelGroup(npcRef, g_rampageRelGroup);
+    }
+    Native_SetPedConfigFlag(npcRef, PCF_NO_CRITICAL_HITS, true);
+    Native_SetPedHeadshotDamageMultiplier(npcRef, 1.0f);
+    Native_DisablePedInjuredOnGroundBehaviour(npcRef);
+    Native_SetPedCanRagdoll(npcRef, false);
+    Native_SetPedToDisableRagdoll(npcRef, true);
+    Native_SetRagdollBlockingFlags(npcRef, RAMPAGE_RAGDOLL_BLOCK_FLAGS);
+    // Binary-verified GTA VI v1.0.2.1 eCombatAttributes:
+    Native_SetPedCombatAttributes(npcRef, 8, false);   // AlwaysFlee = false
+    Native_SetPedCombatAttributes(npcRef, 7, true);    // AlwaysFight = true
+    Native_SetPedCombatAttributes(npcRef, 17, true);   // CanChaseTargetOnFoot = true
+    Native_SetPedCombatAttributes(npcRef, 23, true);   // CanFightArmedPedsWhenNotArmed = true
+    Native_SetPedCombatAttributes(npcRef, 38, true);   // DisableBulletReactions = true
+    Native_SetPedCombatAttributes(npcRef, 43, true);   // DisableFleeFromCombat = true
+    Native_SetPedCombatAttributes(npcRef, 102, true);  // UseCover = true
+    Native_SetPedCombatAttributes(npcRef, 107, true);  // UseInfiniteClips = true
+    Native_SetPedFleeAttributes(npcRef, 2, true);      // FLEE_ATTR_NEVER_FLEE = true
+    Native_SetPedCombatAbility(npcRef, 2);
+    Native_SetPedInfiniteAmmoAll(npcRef, true);
+    Native_SetPedInfiniteAmmoClip(npcRef, true);
+    Native_SetPedKeepTask(npcRef, true);
+    if (rifleHash != 0u && !CallBoolEI(N_IS_PED_ARMED, npcRef, 4)) {
+        Native_SetCurrentPedWeapon(npcRef, rifleHash, true);
+    }
+}
+
+static void TickRampageTestNpcs(const EntityRef& playerRef, const EntityRef& secondaryRef,
+                                uintptr_t playerVt, DWORD nowMs) {
+    static DWORD s_lastPoolSyncMs = 0;
+    for (int i = 0; i < MAX_RAMPAGE_TEST_NPCS; ++i) {
+        RampageTestNpc& slot = g_rampageNpcs[i];
+        if (!slot.active) continue;
+        if (!slot.ref.valid() || !IsEntityAlivePed(slot.ref)) {
+            if (g_cfg.debugLog && slot.ref.valid()) {
+                LogMsg("[TEST-RAMPAGE-DEAD] npc=0x%X lastHp=%d/%d",
+                       slot.handle, Native_GetEntityHealth(slot.ref), Native_GetPedMaxHealth(slot.ref));
+            }
+            slot = RampageTestNpc{};
+            continue;
+        }
+        if ((nowMs - slot.lastMaintainMs) < 1000u) continue;
+        slot.lastMaintainMs = nowMs;
+        if (s_lastPoolSyncMs == 0 || (nowMs - s_lastPoolSyncMs) >= 2000u) {
+            s_lastPoolSyncMs = nowMs;
+            SyncRampageHateAgainstNearbyPedPool(playerRef, secondaryRef, playerVt);
+        }
+        if (slot.invincible) {
+            Native_SetEntityInvincible(slot.ref, true);
+        }
+        const bool inCombat = CallBoolE(N_IS_PED_IN_COMBAT, slot.ref);
+        const bool armed = (slot.weaponHash == 0u) || CallBoolEI(N_IS_PED_ARMED, slot.ref, 4);
+        if (!inCombat || !armed) {
+            ApplyRampageCombatProfile(slot.ref, slot.weaponHash);
+            if (!inCombat) {
+                Native_TaskCombatHatedTargets(slot.ref, 120.0f);
+            }
+        }
+        if (g_cfg.debugLog && (slot.lastHpLogMs == 0 || (nowMs - slot.lastHpLogMs) >= 5000u)) {
+            slot.lastHpLogMs = nowMs;
+            LogMsg("[TEST-RAMPAGE-HP] npc=0x%X hp=%d/%d inv=%d inCombat=%d",
+                   slot.handle, Native_GetEntityHealth(slot.ref), Native_GetPedMaxHealth(slot.ref),
+                   slot.invincible ? 1 : 0, inCombat ? 1 : 0);
+        }
+    }
+}
+
+static void SpawnRampageCrimeTestNpc(const EntityRef& playerRef, const EntityRef& secondaryRef,
+                                     uintptr_t playerVt, const Vec3& playerPos, int pedCount, DWORD nowMs) {
     if (!g_buildVerified || !vh::spawnPed) {
         LogMsg("[TEST-SPAWN] Unavailable (build=%d spawnPed=%d)", g_buildVerified ? 1 : 0, vh::spawnPed ? 1 : 0);
+        return;
+    }
+
+    for (int i = 0; i < MAX_RAMPAGE_TEST_NPCS; ++i) {
+        if (!g_rampageNpcs[i].active || !g_rampageNpcs[i].invincible) continue;
+        if (!g_rampageNpcs[i].ref.valid() || !IsEntityAlivePed(g_rampageNpcs[i].ref)) {
+            g_rampageNpcs[i] = RampageTestNpc{};
+            continue;
+        }
+        Native_SetEntityInvincible(g_rampageNpcs[i].ref, false);
+        g_rampageNpcs[i].invincible = false;
+        LogMsg("[TEST-SPAWN] PageDown disabled invincibility on rampage NPC=0x%X (can spawn again)",
+               g_rampageNpcs[i].handle);
+        if (vh::showNotification) {
+            vh::showNotification("PEO Test: rampage NPC invincibility OFF (can spawn again)");
+        }
         return;
     }
 
@@ -6352,141 +6949,110 @@ static void SpawnFootArrestTestPair(const EntityRef& playerRef, const Vec3& play
         fwd.y /= fLen;
         fwd.z = 0.0f;
     }
-    Vec3 right{ fwd.y, -fwd.x, 0.0f };
-    Vec3 susPos{ playerPos.x + fwd.x * 4.0f - right.x * 1.30f,
-                 playerPos.y + fwd.y * 4.0f - right.y * 1.30f,
+    Vec3 npcPos{ playerPos.x + fwd.x * 4.5f,
+                 playerPos.y + fwd.y * 4.5f,
                  playerPos.z };
-    Vec3 copPos{ playerPos.x + fwd.x * 4.0f + right.x * 1.30f,
-                 playerPos.y + fwd.y * 4.0f + right.y * 1.30f,
-                 playerPos.z };
+    float heading = atan2f(-fwd.x, fwd.y);
 
-    uint64_t susModel = 0ULL;
-    for (int i = 0; i < pedCount && susModel == 0ULL; ++i) {
-        if (!g_peds[i].isCop && !g_peds[i].inVehicle) {
-            susModel = CallU64E(N_GET_ENTITY_MODEL, g_peds[i].ref);
-        }
-    }
-    if (susModel == 0ULL) {
-        for (int i = 0; i < pedCount && susModel == 0ULL; ++i) {
-            if (!g_peds[i].isCop) {
-                susModel = CallU64E(N_GET_ENTITY_MODEL, g_peds[i].ref);
+    static uint32_t s_rng = 0x13579BDFu;
+    s_rng = (s_rng * 1664525u + 1013904223u) ^ static_cast<uint32_t>(nowMs);
+
+    uint64_t npcModel = PickRandomNearbyAmbientPedModel(playerRef, secondaryRef, playerVt, s_rng);
+    if (npcModel == 0ULL) {
+        int candidates[MAX_PEDS];
+        int candCount = 0;
+        for (int i = 0; i < pedCount && candCount < MAX_PEDS; ++i) {
+            if (!g_peds[i].isCop && !g_peds[i].inVehicle) {
+                candidates[candCount++] = i;
             }
         }
-    }
-    if (susModel == 0ULL) {
-        susModel = CallU64E(N_GET_ENTITY_MODEL, playerRef);
-    }
-
-    uint64_t copModel = 0ULL;
-    for (int i = 0; i < pedCount && copModel == 0ULL; ++i) {
-        if (g_peds[i].isCop) {
-            copModel = CallU64E(N_GET_ENTITY_MODEL, g_peds[i].ref);
+        if (candCount == 0) {
+            for (int i = 0; i < pedCount && candCount < MAX_PEDS; ++i) {
+                if (!g_peds[i].isCop) {
+                    candidates[candCount++] = i;
+                }
+            }
+        }
+        if (candCount > 0) {
+            const int chosen = candidates[s_rng % static_cast<uint32_t>(candCount)];
+            npcModel = CallU64E(N_GET_ENTITY_MODEL, g_peds[chosen].ref);
         }
     }
-    bool requestedCopModel = false;
-    if (copModel == 0ULL) {
-        copModel = FALLBACK_COP_MODEL_KEY;
-        if (!EnsureModelLoaded(copModel, 1500u, requestedCopModel)) {
-            LogMsg("[TEST-SPAWN] Failed to load fallback cop model 0x%llX",
-                   static_cast<unsigned long long>(copModel));
-            if (requestedCopModel) Native_SetModelAsNoLongerNeeded(copModel);
-            return;
-        }
+    if (npcModel == 0ULL) {
+        npcModel = CallU64E(N_GET_ENTITY_MODEL, playerRef);
     }
 
-    float susHeading = atan2f(-(copPos.x - susPos.x), copPos.y - susPos.y);
-    float copHeading = atan2f(-(susPos.x - copPos.x), susPos.y - copPos.y);
-
-    alignas(16) float susPos4[4] = { susPos.x, susPos.y, susPos.z, 0.0f };
-    alignas(16) float copPos4[4] = { copPos.x, copPos.y, copPos.z, 0.0f };
-    EntityRef susRef{0, 0};
-    EntityRef copRef{0, 0};
-    int susRet = vh::spawnPed(susModel, susPos4, susHeading, &susRef);
-    int copRet = vh::spawnPed(copModel, copPos4, copHeading, &copRef);
-    if (!susRet || !copRet || !CallBoolE(N_DOES_ENTITY_EXIST, susRef) || !CallBoolE(N_DOES_ENTITY_EXIST, copRef)) {
-        LogMsg("[TEST-SPAWN] Failed (susRet=%d copRet=%d susModel=0x%llX copModel=0x%llX)",
-               susRet, copRet,
-               static_cast<unsigned long long>(susModel),
-               static_cast<unsigned long long>(copModel));
-        DestroyVirtualAnchor(susRef);
-        DestroyVirtualAnchor(copRef);
-        if (requestedCopModel) Native_SetModelAsNoLongerNeeded(copModel);
+    alignas(16) float npcPos4[4] = { npcPos.x, npcPos.y, npcPos.z, 0.0f };
+    EntityRef npcRef{0, 0};
+    int npcRet = vh::spawnPed(npcModel, npcPos4, heading, &npcRef);
+    if (!npcRet || !CallBoolE(N_DOES_ENTITY_EXIST, npcRef)) {
+        LogMsg("[TEST-SPAWN] Failed (ret=%d model=0x%llX)", npcRet, static_cast<unsigned long long>(npcModel));
+        DestroyVirtualAnchor(npcRef);
         return;
     }
 
-    Native_SetEntityVisible(susRef, true);
-    Native_SetEntityAlpha(susRef, 255, false);
-    Native_SetEntityVisible(copRef, true);
-    Native_SetEntityAlpha(copRef, 255, false);
-    HolsterCopToUnarmed(susRef);
+    Native_SetEntityVisible(npcRef, true);
+    Native_SetEntityAlpha(npcRef, 255, false);
+    Native_SetEntityInvincible(npcRef, true);
+    Native_SetPedConfigFlag(npcRef, PCF_NO_CRITICAL_HITS, true);
+    Native_SetPedHeadshotDamageMultiplier(npcRef, 1.0f);
+    Native_DisablePedInjuredOnGroundBehaviour(npcRef);
+    Native_SetPedCanRagdoll(npcRef, false);
+    Native_SetPedToDisableRagdoll(npcRef, true);
+    Native_SetRagdollBlockingFlags(npcRef, RAMPAGE_RAGDOLL_BLOCK_FLAGS);
 
-    vh::nativeInit(N_SET_PED_RELATIONSHIP_GROUP_HASH);
-    PushEntity(copRef);
-    PushInt(static_cast<int>(Joaat("COP")));
-    vh::nativeCall();
+    const uint32_t rifleHash = kTestAssaultRifles[(s_rng >> 8) % 6u];
+    const bool giveOk = GiveWeaponViaVise(npcRef, rifleHash, 240u);
 
-    Native_TaskTurnToFaceEntity(copRef, susRef, 4000);
-    Native_TaskTurnToFaceEntity(susRef, copRef, 4000);
-    for (int w = 0; w < 12 && !g_shutdown.load(std::memory_order_acquire); ++w) {
+    for (int w = 0; w < 2 && !g_shutdown.load(std::memory_order_acquire); ++w) {
         vh::scriptWait(50);
     }
-
-    if (!IsEntityAlivePed(susRef) || !IsEntityAlivePed(copRef)) {
-        LogMsg("[TEST-SPAWN] Spawned pair did not stay alive after wait");
-        if (requestedCopModel) Native_SetModelAsNoLongerNeeded(copModel);
+    if (!IsEntityAlivePed(npcRef)) {
+        LogMsg("[TEST-SPAWN] Spawned rampage NPC did not stay alive after wait");
         return;
     }
 
-    EntityRef susCopy = susRef;
-    uintptr_t susObj = g_fnResolve ? g_fnResolve(&susCopy) : 0;
-    uint32_t susHandle = ResolveEntityHandle(susRef);
-    uint32_t copHandle = ResolveEntityHandle(copRef);
-    uint32_t playerHandle = ResolveEntityHandle(playerRef);
-    RecordOwnTestArrestHandle(susHandle);
-    RecordOwnTestArrestHandle(copHandle);
+    Native_SetEntityInvincible(npcRef, true);
+    Native_SetCurrentPedWeapon(npcRef, rifleHash, true);
 
-    int delta = 0;
-    bool reportOk = false;
-    int32_t incId = -1;
-    int32_t dispRet = -1;
-    if (g_cfg.testSpawnUseNativeReportCrime) {
-        Vec3 curSusPos = Native_GetEntityCoords(susRef);
-        Native_SetCanLawArrest(susRef, true);
-        Native_ReportCrime(susRef, curSusPos, HASH_CRIME_UNARMED_ASSAULT);
-        incId = Native_GetWantedIncidentForPed(susRef, HASH_LAW_COMBAT_LETHAL, false);
-        if (incId < 0) incId = Native_GetWantedIncidentForPed(susRef, 0u, false);
-        if (incId >= 0) Native_SetWantedAiCombatInfo(incId, HASH_LAW_COMBAT_NONLETHAL);
-        dispRet = Native_CreateLawDispatch(susRef, curSusPos, HASH_LAW_COMBAT_NONLETHAL);
-        reportOk = true;
-    } else {
-        bool lawOk = EnsureAnchorLawComponents(susObj, susHandle, playerHandle);
-        Native_SetCanLawArrest(susRef, true);
-        if (lawOk && susObj > 0x10000 && g_fnGetC4A) {
-            void* c4a = g_fnGetC4A(susHandle);
-            if (c4a) {
-                reportOk = npc_wanted_report::SubmitBlueCircleReportWithNpcDesc(
-                    MakeNpcWantedReportApi(), reinterpret_cast<void*>(susObj), c4a, 1, true, &delta);
-            }
+    EnsureRampageRelGroup(playerRef, secondaryRef);
+    SyncRampageHateAgainstNearbyPedPool(playerRef, secondaryRef, playerVt);
+    ApplyRampageCombatProfile(npcRef, rifleHash);
+    Native_TaskCombatHatedTargets(npcRef, 120.0f);
+
+    // Release mission-entity ownership so popType transitions to ambient (discoverable by NpcCrimeReport even with filter_pop7_peds=1).
+    Native_SetPedNoLongerNeeded(npcRef);
+    Native_SetEntityInvincible(npcRef, true);
+
+    const uint32_t npcHandle = ResolveEntityHandle(npcRef);
+    const DWORD stampMs = GetTickCount();
+    int storeIdx = -1;
+    DWORD oldestMs = MAXDWORD;
+    int oldestIdx = 0;
+    for (int i = 0; i < MAX_RAMPAGE_TEST_NPCS; ++i) {
+        if (!g_rampageNpcs[i].active) {
+            storeIdx = i;
+            break;
+        }
+        if (g_rampageNpcs[i].lastMaintainMs < oldestMs) {
+            oldestMs = g_rampageNpcs[i].lastMaintainMs;
+            oldestIdx = i;
         }
     }
+    if (storeIdx < 0) storeIdx = oldestIdx;
+    g_rampageNpcs[storeIdx] = RampageTestNpc{};
+    g_rampageNpcs[storeIdx].active = true;
+    g_rampageNpcs[storeIdx].invincible = true;
+    g_rampageNpcs[storeIdx].ref = npcRef;
+    g_rampageNpcs[storeIdx].handle = npcHandle;
+    g_rampageNpcs[storeIdx].weaponHash = rifleHash;
+    g_rampageNpcs[storeIdx].lastMaintainMs = stampMs;
+    g_rampageNpcs[storeIdx].lastHpLogMs = stampMs;
 
-    vh::scriptWait(100);
-    int wl = CallIntE(N_GET_PLAYER_WANTED_LEVEL, susRef);
-    bool inc = Native_IsLawIncidentActive(susRef);
-    bool hasC4A = (g_fnHasC4A && g_fnHasC4A(susHandle) != 0);
-    bool copOk = IsPedACopFast(copHandle, copRef);
-    float dist = Dist(Native_GetEntityCoords(copRef), Native_GetEntityCoords(susRef));
-
-    LogMsg("[TEST-SPAWN] PageDown spawned sus=0x%X (model=0x%llX method=%s hasC4A=%d wl=%d inc=%d incId=%d dispRet=%d reportOk=%d delta=%d) + cop=0x%X (model=0x%llX isCop=%d) dist=%.2fm",
-           susHandle, static_cast<unsigned long long>(susModel),
-           g_cfg.testSpawnUseNativeReportCrime ? "native_report_crime" : "legacy_ccrime",
-           hasC4A ? 1 : 0, wl, inc ? 1 : 0, incId, dispRet, reportOk ? 1 : 0, delta,
-           copHandle, static_cast<unsigned long long>(copModel), copOk ? 1 : 0, dist);
+    LogMsg("[TEST-SPAWN] PageDown spawned invincible rampage NPC=0x%X model=0x%llX rifle=0x%08X giveOk=%d relGrp=0x%08X",
+           npcHandle, static_cast<unsigned long long>(npcModel), rifleHash, giveOk ? 1 : 0, g_rampageRelGroup);
     if (vh::showNotification) {
-        vh::showNotification("ArrestNPC Test: spawned wanted NPC + cop");
-    }
-    if (requestedCopModel) {
-        Native_SetModelAsNoLongerNeeded(copModel);
+        vh::showNotification("PEO Test: spawned invincible rampage NPC (PageDown again to cancel)");
     }
 }
 
@@ -6564,6 +7130,69 @@ static bool BindGameAndViceHook() {
     return true;
 }
 
+static void AbortAllSessions(const char* reason);
+
+static void ReloadRuntimeConfig() {
+    auto rdInt = [](const char* key, int defVal) -> int {
+        return GetPrivateProfileIntA("Settings", key, defVal, g_iniPath);
+    };
+    auto rdFloat = [](const char* key, float defVal) -> float {
+        char buf[64] = {}, defBuf[64] = {};
+        snprintf(defBuf, sizeof(defBuf), "%.2f", defVal);
+        GetPrivateProfileStringA("Settings", key, defBuf, buf, sizeof(buf), g_iniPath);
+        char* end = nullptr;
+        float v = strtof(buf, &end);
+        return (end != buf && std::isfinite(v)) ? v : defVal;
+    };
+
+    const bool oldEnabled = g_cfg.enabled;
+    g_cfg.enabled                = rdInt("enabled", g_cfg.enabled ? 1 : 0) != 0;
+    g_cfg.maxConcurrentArrests   = rdInt("max_concurrent_arrests", g_cfg.maxConcurrentArrests);
+    g_cfg.ignoreWhenPlayerWanted = rdInt("ignore_when_player_wanted", g_cfg.ignoreWhenPlayerWanted ? 1 : 0) != 0;
+    g_cfg.copDetectRadius        = rdFloat("cop_detect_radius", g_cfg.copDetectRadius);
+    g_cfg.standoffConfirmMs      = rdInt("standoff_confirm_ms", g_cfg.standoffConfirmMs);
+    g_cfg.nativeNonLethalForce   = rdInt("native_nonlethal_force", g_cfg.nativeNonLethalForce ? 1 : 0) != 0;
+    g_cfg.callBackupVehicle      = rdInt("call_backup_vehicle", g_cfg.callBackupVehicle ? 1 : 0) != 0;
+    g_cfg.searchCruiserRadius    = rdFloat("search_cruiser_radius", g_cfg.searchCruiserRadius);
+    g_cfg.backupDriveSpeed       = rdFloat("backup_drive_speed", g_cfg.backupDriveSpeed);
+    g_cfg.departDriveSpeed       = rdFloat("depart_drive_speed", g_cfg.departDriveSpeed);
+    g_cfg.missionGuardEnabled    = rdInt("mission_guard_enabled", g_cfg.missionGuardEnabled ? 1 : 0) != 0;
+    g_cfg.missionGuardResumeDelayMs = rdInt("mission_guard_resume_delay_ms", g_cfg.missionGuardResumeDelayMs);
+    g_cfg.filterPop7Peds         = rdInt("filter_pop7_peds", g_cfg.filterPop7Peds ? 1 : 0) != 0;
+    g_cfg.testSpawnKeyEnabled    = rdInt("test_spawn_key_enabled", g_cfg.testSpawnKeyEnabled ? 1 : 0) != 0;
+    const bool newDebugLog       = rdInt("debug_log", g_cfg.debugLog ? 1 : 0) != 0;
+
+    if (g_cfg.maxConcurrentArrests < 1) g_cfg.maxConcurrentArrests = 1;
+    if (g_cfg.maxConcurrentArrests > 4) g_cfg.maxConcurrentArrests = 4;
+    if (g_cfg.copDetectRadius < 1.5f)   g_cfg.copDetectRadius = 1.5f;
+    if (g_cfg.standoffConfirmMs < 500)  g_cfg.standoffConfirmMs = 500;
+    if (g_cfg.searchCruiserRadius < 15.0f) g_cfg.searchCruiserRadius = 15.0f;
+    if (g_cfg.backupDriveSpeed < 6.0f)  g_cfg.backupDriveSpeed = 6.0f;
+    if (g_cfg.departDriveSpeed < 6.0f)  g_cfg.departDriveSpeed = 6.0f;
+    if (g_cfg.missionGuardResumeDelayMs < 0) g_cfg.missionGuardResumeDelayMs = 0;
+    if (g_cfg.missionGuardResumeDelayMs > 10000) g_cfg.missionGuardResumeDelayMs = 10000;
+    g_missionGuard.enabled = g_cfg.missionGuardEnabled;
+    g_missionGuard.resumeDelayMs = static_cast<DWORD>(g_cfg.missionGuardResumeDelayMs);
+
+    if (g_logCsInit) EnterCriticalSection(&g_logCs);
+    if (newDebugLog && !g_logFile && g_logPath[0]) {
+        g_logFile = fopen(g_logPath, "a");
+    } else if (!newDebugLog && g_logFile) {
+        fflush(g_logFile);
+        fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+    g_cfg.debugLog = newDebugLog;
+    if (g_logCsInit) LeaveCriticalSection(&g_logCs);
+
+    if (oldEnabled && !g_cfg.enabled) {
+        AbortAllSessions("settings_disabled");
+    }
+    LogMsg("[SETTINGS] Hot-reloaded ArrestNPC.ini (enabled=%d maxArrests=%d pop7=%d guard=%d debugLog=%d)",
+           g_cfg.enabled ? 1 : 0, g_cfg.maxConcurrentArrests, g_cfg.filterPop7Peds ? 1 : 0,
+           g_cfg.missionGuardEnabled ? 1 : 0, g_cfg.debugLog ? 1 : 0);
+}
+
 static void ScriptMain() {
     LogMsg("ScriptMain v2.0.4 (ArrestNPC) started. enabled=%d maxArrests=%d detectR=%.1f "
            "standoffMs=%d timeoutMs=%d searchCarR=%.1f backup=%d nativeAnim=%d animCapMs=%d pairWaitMs=%d startDist=%.2f allowClose=%d animHash=0x%08X spawnPed=%d testKey=%d(0x%02X) testNativeReport=%d filterPop7=%d",
@@ -6593,6 +7222,11 @@ static void ScriptMain() {
 
     while (!g_shutdown.load(std::memory_order_acquire)) {
         vh::scriptWait(100);
+
+        static uint32_t s_peoSettingsSeq = 0;
+        if (PeoSettingsCoord::PollModuleChanged(PeoSettingsCoord::MOD_ARREST_NPC, s_peoSettingsSeq)) {
+            ReloadRuntimeConfig();
+        }
 
         if (!g_cfg.enabled || !g_buildVerified) {
             vh::scriptWait(250);
@@ -6665,7 +7299,12 @@ static void ScriptMain() {
                 SafeRead(playerObj, &playerVt);
             }
             EntityRef secondaryRef = CallEntity0(N_SECONDARY_PLAYER_PED);
-            pedCount = ScanPeds(playerRef, secondaryRef, playerVt, nowMs);
+            bool hasRampage = false;
+            for (int ri = 0; ri < MAX_RAMPAGE_TEST_NPCS; ++ri) {
+                if (g_rampageNpcs[ri].active) { hasRampage = true; break; }
+            }
+            const bool forceResolveCops = (activeSess > 0) || (g_copStyleCount > 0) || hasRampage;
+            pedCount = ScanPeds(playerRef, secondaryRef, playerVt, nowMs, forceResolveCops);
 
             if (g_cfg.testSpawnKeyEnabled && g_cfg.testSpawnKeyVk > 0) {
                 static bool s_testKeyWasDown = false;
@@ -6677,11 +7316,14 @@ static void ScriptMain() {
                                ((GetAsyncKeyState(g_cfg.testSpawnKeyVk) & 0x8000) != 0);
                 if (keyDown && !s_testKeyWasDown && (nowMs - s_lastTestSpawnMs) >= 2500u) {
                     s_lastTestSpawnMs = nowMs;
-                    SpawnFootArrestTestPair(playerRef, playerPos, pedCount, nowMs);
-                    pedCount = ScanPeds(playerRef, secondaryRef, playerVt, GetTickCount());
+                    SpawnRampageCrimeTestNpc(playerRef, secondaryRef, playerVt, playerPos, pedCount, nowMs);
+                    pedCount = ScanPeds(playerRef, secondaryRef, playerVt, GetTickCount(), true);
                     nowMs = GetTickCount();
                 }
                 s_testKeyWasDown = keyDown;
+            }
+            if (pedCount > 0) {
+                TickRampageTestNpcs(playerRef, secondaryRef, playerVt, nowMs);
             }
         }
 
@@ -6803,6 +7445,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
         }
         RemoveThreatStateHooks();
         RestoreArrestIsLocalPlayerPatches();
+        PeoSettingsCoord::Shutdown();
         if (g_logFile) {
             LogMsg("=== ArrestNPC v2.0.5 unloaded ===");
             if (g_logCsInit) EnterCriticalSection(&g_logCs);

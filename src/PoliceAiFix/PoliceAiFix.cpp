@@ -21,6 +21,7 @@
 #include "../common/NpcWantedReport.h"
 #include "../common/MissionGuard.h"
 #include "../common/EntityScriptGuard.h"
+#include "../common/PeoSettingsCoord.h"
 
 // ============================================================================
 // Compile-time JOAAT hash
@@ -328,7 +329,12 @@ static void LogMsg(const char* fmt, ...) {
     vfprintf(g_logFile, fmt, ap);
     va_end(ap);
     fputc('\n', g_logFile);
-    fflush(g_logFile);
+    static DWORD s_lastFlushMs = 0;
+    const DWORD fn = GetTickCount();
+    if (s_lastFlushMs == 0 || (fn - s_lastFlushMs) >= 500u) {
+        fflush(g_logFile);
+        s_lastFlushMs = fn;
+    }
 }
 
 static void InitPathsAndLog() {
@@ -445,17 +451,19 @@ static void InitPathsAndLog() {
 // ============================================================================
 static constexpr int MAX_SUPPRESSED = 128;
 static std::atomic<uint32_t> g_suppressedHandles[MAX_SUPPRESSED];
+static std::atomic<int32_t>  g_suppressedCount{0};
 static std::atomic<uint64_t> g_hookSuppressedTicks{0};
 static std::atomic<uint64_t> g_hookTotalTicks{0};
 
 static void ClearAllSuppressed() {
+    g_suppressedCount.store(0, std::memory_order_release);
     for (int i = 0; i < MAX_SUPPRESSED; ++i) {
         g_suppressedHandles[i].store(0, std::memory_order_release);
     }
 }
 
 static bool IsHandleSuppressed(uint32_t pedHandle) {
-    if (pedHandle == 0) return false;
+    if (pedHandle == 0 || g_suppressedCount.load(std::memory_order_acquire) <= 0) return false;
     for (int i = 0; i < MAX_SUPPRESSED; ++i) {
         if (g_suppressedHandles[i].load(std::memory_order_relaxed) == pedHandle) {
             return true;
@@ -475,11 +483,15 @@ static void SetHandleSuppressed(uint32_t pedHandle, bool suppress) {
         }
         if (freeSlot >= 0) {
             g_suppressedHandles[freeSlot].store(pedHandle, std::memory_order_release);
+            g_suppressedCount.fetch_add(1, std::memory_order_release);
         }
     } else {
         for (int i = 0; i < MAX_SUPPRESSED; ++i) {
             if (g_suppressedHandles[i].load(std::memory_order_relaxed) == pedHandle) {
                 g_suppressedHandles[i].store(0, std::memory_order_release);
+                if (g_suppressedCount.fetch_sub(1, std::memory_order_release) <= 1) {
+                    g_suppressedCount.store(0, std::memory_order_release);
+                }
             }
         }
     }
@@ -518,7 +530,7 @@ static void __fastcall Hook_LawOrderTick(void* lawOrder) {
             if (entityType == 3) {
                 uint32_t pedHandle = *reinterpret_cast<uint32_t*>(pedAddr + 0x9C);
                 if (IsHandleSuppressed(pedHandle) ||
-                    ArrestCoord::IsCopOwned(pedHandle, GetTickCount64())) {
+                    ArrestCoord::IsCopOwnedNow(pedHandle)) {
                     suppress = true;
                     g_hookSuppressedTicks.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1043,6 +1055,12 @@ static LawPoolInfo InspectLawIncidentPool() {
         int32_t state = 0;
         if (!SafeRead(zone + 0x2B58, &state)) continue;
         if (state == 1) {
+            // [zone+0xB26E] bit 2 (0x04) clears as soon as the suspect escapes / wanted ends,
+            // while the CLawIncident pool slot lingers in cooldown (state==1, b26e=0x31/0x21).
+            if (info.stride >= 0xB270) {
+                uint8_t b26e = 0;
+                if (!SafeRead(zone + 0xB26Eu, &b26e) || (b26e & 0x04u) == 0u) continue;
+            }
             info.activeZones++;
             uint64_t zflags = 0;
             uint32_t b258 = 0;
@@ -1533,6 +1551,58 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         }
     }
     const uint32_t playerRelGrp = playerRef.valid() ? CallU32E(N_GET_PED_RELATIONSHIP_GROUP_HASH, playerRef) : 0u;
+
+    // Pass 0 (pure memory, 0 Natives): gather living cop positions for Fix2 proximity culling.
+    static constexpr int MAX_COP_FAST = 64;
+    Vec3 copFastPos[MAX_COP_FAST] = {};
+    int copFastCount = 0;
+    const bool useFastCopCull = (g_fnGetLawComp != nullptr && g_fnIsPedACop != nullptr);
+    if (useFastCopCull) {
+        for (uint32_t i = 0; i < pi.count && copFastCount < MAX_COP_FAST; ++i) {
+            if (flagsPtr > 0x10000 && pi.mask != 0) {
+                uint32_t fl = 0;
+                if (!SafeRead(flagsPtr + static_cast<uintptr_t>(i) * 4, &fl)) continue;
+                if ((fl & pi.mask) != pi.mask) continue;
+            }
+            uintptr_t pedObj = pi.base + static_cast<uintptr_t>(i) * pi.stride;
+            if (playerVt != 0) {
+                uintptr_t vt = 0;
+                if (!SafeRead(pedObj, &vt) || vt != playerVt) continue;
+            } else {
+                uint8_t etype = 0;
+                if (!SafeRead(pedObj + 0x30, &etype) || etype != 3) continue;
+            }
+            uint32_t handle = 0;
+            if (!SafeRead(pedObj + 0x9C, &handle) || handle == 0) continue;
+            if (playerObj != 0 && pedObj == playerObj) continue;
+            if (secondaryObj != 0 && pedObj == secondaryObj) continue;
+            if (secondaryRaw != 0 && handle == secondaryRaw) continue;
+            if (g_fnIsLocalPlayer && g_fnIsLocalPlayer(handle)) continue;
+            if (entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds)) continue;
+            uint8_t f37 = 0;
+            if (SafeRead(pedObj + 0x37, &f37) && (f37 & 1u) != 0) continue;
+            void* lawComp = g_fnGetLawComp(handle);
+            if (!lawComp || !g_fnIsPedACop(lawComp, 0)) continue;
+            Vec3 cpos{0.0f, 0.0f, 0.0f};
+            if (ReadEntityWorldPosFast(pedObj, cpos.x, cpos.y, cpos.z)) {
+                copFastPos[copFastCount++] = cpos;
+            }
+        }
+    }
+    const float maxMeleeR  = (g_cfg.meleeWitnessRadius < g_cfg.meleeReactRadius)
+                             ? g_cfg.meleeWitnessRadius : g_cfg.meleeReactRadius;
+    const float copMeleeR2 = (maxMeleeR + 6.0f) * (maxMeleeR + 6.0f);
+    const float copGunR2   = (g_cfg.copGunWitnessRadius + 8.0f) * (g_cfg.copGunWitnessRadius + 8.0f);
+    const float copF3R2    = 90.0f * 90.0f;
+    auto minCopDistSq = [&](const Vec3& p) -> float {
+        float best = 1e30f;
+        for (int c = 0; c < copFastCount; ++c) {
+            float d2 = DistSq(p, copFastPos[c]);
+            if (d2 < best) best = d2;
+        }
+        return best;
+    };
+
     int found = 0;
     for (uint32_t i = 0; i < pi.count && found < MAX_PEDS; ++i) {
         if (flagsPtr > 0x10000 && pi.mask != 0) {
@@ -1559,10 +1629,12 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         if (g_fnIsPlayerCompanion && g_fnIsPlayerCompanion(handle)) continue;
         // Skip permanent (popType==6) and optionally mission/random-event (popType==7) script entities.
         if (entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds)) continue;
+        uint8_t f37 = 0;
+        if (SafeRead(pedObj + 0x37, &f37) && (f37 & 1u) != 0) continue;
 
         bool preCop = false;
         bool preCopKnown = false;
-        if (g_fnGetLawComp && g_fnIsPedACop) {
+        if (useFastCopCull) {
             void* lawComp = g_fnGetLawComp(handle);
             preCop = (lawComp && g_fnIsPedACop(lawComp, 0));
             preCopKnown = true;
@@ -1570,9 +1642,20 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
 
         Vec3 pos{0.0f, 0.0f, 0.0f};
         const bool gotFastPos = ReadEntityWorldPosFast(pedObj, pos.x, pos.y, pos.z);
-        if (preCopKnown && !preCop && gotFastPos && !FindThreat(handle) &&
-            DistSq(pos, playerPos) > (120.0f * 120.0f)) {
-            continue;
+        const bool isTrackedThreat = (g_threatCount > 0 && FindThreat(handle) != nullptr);
+        float copD2 = 1e30f;
+        if (preCopKnown && !preCop && gotFastPos && !isTrackedThreat) {
+            if (DistSq(pos, playerPos) > (120.0f * 120.0f)) {
+                continue;
+            }
+            copD2 = minCopDistSq(pos);
+            if (!scanShooters) {
+                if (copFastCount == 0) continue;
+                const float keepR2 = g_cfg.copAttackNpcBlueCircle
+                    ? (copGunR2 > copF3R2 ? copGunR2 : copF3R2)
+                    : copGunR2;
+                if (copD2 > keepR2) continue;
+            }
         }
 
         EntityRef ref = {0, 0};
@@ -1613,11 +1696,11 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         }
 
         if (!gotFastPos && !Native_GetEntityCoords(ref, pos)) continue;
-
-        if (!isCop && g_cfg.meleeMinDamage > 0 && (scanMeleeOnPlayer || scanDirectNpcCrimes) &&
-            i < MAX_HP_SLOTS && DistSq(pos, playerPos) <= 100.0f * 100.0f) {
-            UpdatePedHealthTrack(g_hpTrack[i], ref, CallIntE(N_GET_ENTITY_HEALTH, ref), nowMs);
+        if (!isCop && !gotFastPos) {
+            copD2 = minCopDistSq(pos);
         }
+        const bool nearCopMelee = (!useFastCopCull) || (copFastCount > 0 && copD2 <= copMeleeR2);
+        const bool nearCopGun   = (!useFastCopCull) || (copFastCount > 0 && copD2 <= copGunR2);
 
         bool shooting    = false;
         bool armedCombat = false;
@@ -1626,9 +1709,9 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
 
         if (isCop) {
             shooting = CallBoolE(N_IS_PED_SHOOTING, ref);
-        } else if (scanShooters || scanDirectNpcCrimes) {
+        } else if (scanShooters || (scanDirectNpcCrimes && nearCopGun)) {
             shooting = CallBoolE(N_IS_PED_SHOOTING, ref);
-            if (!shooting && scanShooters) {
+            if (!shooting && scanShooters && isTrackedThreat) {
                 hasFirearm = CallBoolEI(N_IS_PED_ARMED, ref, 4);
                 firearmChecked = true;
                 if (hasFirearm) {
@@ -1651,7 +1734,7 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
         bool inMeleeCached  = false;
         EntityRef meleeTgtCached{};
 
-        if (!isCop && scanMeleeOnPlayer && !playerInVehicle) {
+        if (!isCop && scanMeleeOnPlayer && nearCopMelee && !playerInVehicle) {
             float dPlayerSq = DistSq(pos, playerPos);
             if (dPlayerSq <= 12.0f * 12.0f) {
                 inVehCached  = Native_IsPedInAnyVehicle(ref, false);
@@ -1712,34 +1795,36 @@ static int ScanPedPool(const EntityRef& playerRef, const EntityRef& secondaryRef
                 victimPos       = playerPos;
             } else if (scanDirectNpcCrimes && shooting) {
                 directCrimeKind = 4; // GUNFIRE
-            } else if (scanDirectNpcCrimes) {
-                if (!inVehChecked) {
-                    inVehCached  = Native_IsPedInAnyVehicle(ref, false);
-                    inVehChecked = true;
+            } else if (scanDirectNpcCrimes && nearCopMelee) {
+                if (!meleeChecked) {
+                    inMeleeCached = CallBoolE(N_IS_PED_IN_MELEE_COMBAT, ref);
+                    meleeChecked  = true;
                 }
-                if (!inVehCached) {
-                    if (!meleeChecked) {
-                        inMeleeCached = CallBoolE(N_IS_PED_IN_MELEE_COMBAT, ref);
-                        meleeChecked  = true;
-                        if (inMeleeCached) {
+                if (inMeleeCached) {
+                    if (!inVehChecked) {
+                        inVehCached  = Native_IsPedInAnyVehicle(ref, false);
+                        inVehChecked = true;
+                    }
+                    if (!inVehCached) {
+                        if (!meleeTgtCached.valid()) {
                             meleeTgtCached = CallEntityE(N_GET_MELEE_TARGET_FOR_PED, ref);
                         }
-                    }
-                    if (inMeleeCached && meleeTgtCached.valid() && !(meleeTgtCached == playerRef) &&
-                        !(secondaryRef.valid() && meleeTgtCached == secondaryRef) &&
-                        CallBoolE(N_DOES_ENTITY_EXIST, meleeTgtCached)) {
-                        const bool targetDead = CallBoolEI(N_IS_PED_DEAD_OR_DYING, meleeTgtCached, 0);
-                        Vec3 tp{0.0f, 0.0f, 0.0f};
-                        if (Native_GetEntityCoords(meleeTgtCached, tp) &&
-                            DistSq(pos, tp) <= 6.0f * 6.0f) {
-                            if (Native_HasEntityBeenDamagedByEntity(meleeTgtCached, ref)) {
-                                bool realDmg = VerifyRealMeleeDamage(meleeTgtCached, UINT32_MAX, playerRef, nowMs, targetDead);
-                                Native_ClearEntityLastDamageEntity(meleeTgtCached);
-                                if (realDmg) {
-                                    directCrimeKind = CallBoolE(N_IS_PED_A_COP, meleeTgtCached) ? 3 : 2;
-                                    victimRef       = meleeTgtCached;
-                                    victimPos       = tp;
-                                    meleeSignal     = 2;
+                        if (meleeTgtCached.valid() && !(meleeTgtCached == playerRef) &&
+                            !(secondaryRef.valid() && meleeTgtCached == secondaryRef) &&
+                            CallBoolE(N_DOES_ENTITY_EXIST, meleeTgtCached)) {
+                            const bool targetDead = CallBoolEI(N_IS_PED_DEAD_OR_DYING, meleeTgtCached, 0);
+                            Vec3 tp{0.0f, 0.0f, 0.0f};
+                            if (Native_GetEntityCoords(meleeTgtCached, tp) &&
+                                DistSq(pos, tp) <= 6.0f * 6.0f) {
+                                if (Native_HasEntityBeenDamagedByEntity(meleeTgtCached, ref)) {
+                                    bool realDmg = VerifyRealMeleeDamage(meleeTgtCached, UINT32_MAX, playerRef, nowMs, targetDead);
+                                    Native_ClearEntityLastDamageEntity(meleeTgtCached);
+                                    if (realDmg) {
+                                        directCrimeKind = CallBoolE(N_IS_PED_A_COP, meleeTgtCached) ? 3 : 2;
+                                        victimRef       = meleeTgtCached;
+                                        victimPos       = tp;
+                                        meleeSignal     = 2;
+                                    }
                                 }
                             }
                         }
@@ -2270,6 +2355,76 @@ static bool TryTriggerBlueCircleFromCopAttack(int pedCount, DWORD nowMs, uint64_
 // ============================================================================
 // Main Script Fiber (Runs Every Frame via ViceHook)
 // ============================================================================
+static void SuspendForMission();
+
+static void ReloadRuntimeConfig() {
+    auto readInt = [](const char* key, int defVal) -> int {
+        return GetPrivateProfileIntA("Settings", key, defVal, g_iniPath);
+    };
+    auto readFloat = [](const char* key, float defVal) -> float {
+        char buf[64] = {}, defBuf[64] = {};
+        snprintf(defBuf, sizeof(defBuf), "%.2f", defVal);
+        GetPrivateProfileStringA("Settings", key, defBuf, buf, sizeof(buf), g_iniPath);
+        return static_cast<float>(atof(buf));
+    };
+
+    const bool oldEnabled        = g_cfg.enabled;
+    g_cfg.enabled                = readInt("enabled", g_cfg.enabled ? 1 : 0) != 0;
+    g_cfg.fixBlueCircleShooters  = readInt("fix_blue_circle_shooters", g_cfg.fixBlueCircleShooters ? 1 : 0) != 0;
+    g_cfg.onlyInBlueCircle       = readInt("only_in_blue_circle", g_cfg.onlyInBlueCircle ? 1 : 0) != 0;
+    g_cfg.fixNpcMeleePlayer      = readInt("fix_npc_melee_player", g_cfg.fixNpcMeleePlayer ? 1 : 0) != 0;
+    g_cfg.copWitnessNpcCrimes    = readInt("cop_witness_npc_crimes", g_cfg.copWitnessNpcCrimes ? 1 : 0) != 0;
+    g_cfg.meleeIgnoreWhenWanted  = readInt("melee_ignore_when_player_wanted", g_cfg.meleeIgnoreWhenWanted ? 1 : 0) != 0;
+    g_cfg.copAttackNpcBlueCircle = readInt("cop_attack_npc_create_blue_circle", g_cfg.copAttackNpcBlueCircle ? 1 : 0) != 0;
+    g_cfg.reactRadius            = readFloat("react_radius", g_cfg.reactRadius);
+    g_cfg.meleeWitnessRadius     = readFloat("melee_witness_radius", g_cfg.meleeWitnessRadius);
+    g_cfg.copGunWitnessRadius    = readFloat("cop_gun_witness_radius", g_cfg.copGunWitnessRadius);
+    g_cfg.meleeWitnessRequireLos = readInt("melee_witness_require_los", g_cfg.meleeWitnessRequireLos ? 1 : 0) != 0;
+    g_cfg.maxEngagedCops         = readInt("max_engaged_cops", g_cfg.maxEngagedCops);
+    g_cfg.combatMode             = readInt("combat_mode", g_cfg.combatMode);
+    g_cfg.copAttackMeleeStars    = readInt("cop_attack_melee_stars", g_cfg.copAttackMeleeStars);
+    g_cfg.copAttackGunStars      = readInt("cop_attack_gun_stars", g_cfg.copAttackGunStars);
+    g_cfg.blueCircleScannerAudio = readInt("blue_circle_scanner_audio", g_cfg.blueCircleScannerAudio ? 1 : 0) != 0;
+    g_cfg.missionGuardEnabled    = readInt("mission_guard_enabled", g_cfg.missionGuardEnabled ? 1 : 0) != 0;
+    g_cfg.missionGuardResumeDelayMs = readInt("mission_guard_resume_delay_ms", g_cfg.missionGuardResumeDelayMs);
+    g_cfg.filterPop7Peds         = readInt("filter_pop7_peds", g_cfg.filterPop7Peds ? 1 : 0) != 0;
+    g_cfg.meleeMinDamage         = readInt("melee_min_damage", g_cfg.meleeMinDamage);
+    const bool newDebugLog       = readInt("debug_log", g_cfg.debugLog ? 1 : 0) != 0;
+
+    if (g_cfg.maxEngagedCops < 1)   g_cfg.maxEngagedCops = 1;
+    if (g_cfg.maxEngagedCops > 120) g_cfg.maxEngagedCops = 120;
+    if (g_cfg.reactRadius < 10.0f)  g_cfg.reactRadius = 10.0f;
+    if (g_cfg.disengageRadius < g_cfg.reactRadius + 15.0f) {
+        g_cfg.disengageRadius = g_cfg.reactRadius + 15.0f;
+    }
+    if (g_cfg.meleeWitnessRadius < 2.0f) g_cfg.meleeWitnessRadius = 2.0f;
+    if (g_cfg.meleeReactRadius < g_cfg.meleeWitnessRadius) {
+        g_cfg.meleeReactRadius = g_cfg.meleeWitnessRadius;
+    }
+    if (g_cfg.meleeMinDamage < 0)   g_cfg.meleeMinDamage = 0;
+    if (g_cfg.meleeMinDamage > 100) g_cfg.meleeMinDamage = 100;
+    if (g_cfg.missionGuardResumeDelayMs < 0)     g_cfg.missionGuardResumeDelayMs = 0;
+    if (g_cfg.missionGuardResumeDelayMs > 10000) g_cfg.missionGuardResumeDelayMs = 10000;
+    g_missionGuard.enabled = g_cfg.missionGuardEnabled;
+    g_missionGuard.resumeDelayMs = static_cast<DWORD>(g_cfg.missionGuardResumeDelayMs);
+
+    if (newDebugLog && !g_logFile && g_logPath[0]) {
+        g_logFile = fopen(g_logPath, "a");
+    } else if (!newDebugLog && g_logFile) {
+        fflush(g_logFile);
+        fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+    g_cfg.debugLog = newDebugLog;
+
+    if (oldEnabled && !g_cfg.enabled) {
+        SuspendForMission();
+    }
+    LogMsg("[SETTINGS] Hot-reloaded PoliceAiFix.ini (enabled=%d pop7=%d guard=%d debugLog=%d)",
+           g_cfg.enabled ? 1 : 0, g_cfg.filterPop7Peds ? 1 : 0,
+           g_cfg.missionGuardEnabled ? 1 : 0, g_cfg.debugLog ? 1 : 0);
+}
+
 static void ScriptMain() {
     LogMsg("ScriptMain v2.9.1 (PoliceAiFix) started. enabled=%d "
            "fixShooters=%d onlyInBlue=%d useHook=%d combatMode=%d overrideCI=%d "
@@ -2314,6 +2469,10 @@ static void ScriptMain() {
     uint32_t totalCopBlueCircles    = 0;
 
     while (!g_shutdown.load(std::memory_order_acquire)) {
+        static uint32_t s_peoSettingsSeq = 0;
+        if (PeoSettingsCoord::PollModuleChanged(PeoSettingsCoord::MOD_POLICE_AI_FIX, s_peoSettingsSeq)) {
+            ReloadRuntimeConfig();
+        }
         if (!g_cfg.enabled || !g_buildVerified) {
             vh_scriptWait(250);
             continue;
@@ -2558,7 +2717,8 @@ static void ScriptMain() {
             }
             if (anyCopInCombatForF3) {
                 // Cop is actively in combat right now — poll at activeTickMs (damage record persists until cleared)
-                vh_scriptWait(static_cast<DWORD>(g_cfg.activeTickMs));
+                const bool stayHot = blueActive || (g_threatCount > 0) || (g_engagedCount > 0) || anyCopInCombatForF3;
+        vh_scriptWait(stayHot ? static_cast<DWORD>(g_cfg.activeTickMs) : 150u);
             } else {
                 vh_scriptWait(150);
             }
@@ -2861,7 +3021,8 @@ static void ScriptMain() {
                 LogMsg("[SLOW-TICK] total=%.1fms (scan=%.1f post=%.1f) peds=%d cops=%d idle=0", totalMs, scanMs, postMs, pedCount, copCount);
             }
         }
-        vh_scriptWait(static_cast<DWORD>(g_cfg.activeTickMs));
+        const bool stayHot = blueActive || (g_threatCount > 0) || (g_engagedCount > 0) || anyCopInCombatForF3;
+        vh_scriptWait(stayHot ? static_cast<DWORD>(g_cfg.activeTickMs) : 150u);
     }
 
     g_scanner.Shutdown(false);
@@ -2956,6 +3117,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
     case DLL_PROCESS_DETACH:
         g_shutdown.store(true, std::memory_order_release);
         g_scanner.Shutdown(false);
+        PeoSettingsCoord::Shutdown();
         if (vh_scriptUnregister) {
             vh_scriptUnregister(hModule);
         }

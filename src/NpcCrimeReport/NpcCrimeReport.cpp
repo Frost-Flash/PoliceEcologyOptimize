@@ -29,6 +29,7 @@
 #include "../common/MissionGuard.h"
 #include "../common/GameLanguage.h"
 #include "../common/EntityScriptGuard.h"
+#include "../common/PeoSettingsCoord.h"
 
 // ============================================================================
 // ViceHook ABI (dynamically resolved from ViceHook.dll)
@@ -43,8 +44,6 @@ namespace vh {
     using NativeCallFn     = uint64_t* (*)();
     using NativeExistsFn   = int (*)(uint64_t);
     using GetGameBaseFn    = uintptr_t (*)();
-    using DrawTextFn       = void (*)(const char* text, float x, float y, float scale, uint32_t argb, int align);
-    using ShowNotifFn      = void (*)(const char* text);
     using HudNoticeFn      = uint32_t (*)(int type, const char* text, float seconds);
 
     static ScriptRegisterFn scriptRegister   = nullptr;
@@ -55,8 +54,6 @@ namespace vh {
     static NativeCallFn     nativeCall       = nullptr;
     static NativeExistsFn   nativeExists     = nullptr;
     static GetGameBaseFn    getGameBase      = nullptr;
-    static DrawTextFn       drawText         = nullptr;
-    static ShowNotifFn      showNotification = nullptr;
     static HudNoticeFn      hudNotice        = nullptr;
 
     static bool Init() {
@@ -70,8 +67,6 @@ namespace vh {
         nativeCall       = reinterpret_cast<NativeCallFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeCall")));
         nativeExists     = reinterpret_cast<NativeExistsFn>(reinterpret_cast<void*>(GetProcAddress(h, "nativeExists")));
         getGameBase      = reinterpret_cast<GetGameBaseFn>(reinterpret_cast<void*>(GetProcAddress(h, "getGameBase")));
-        drawText         = reinterpret_cast<DrawTextFn>(reinterpret_cast<void*>(GetProcAddress(h, "drawText")));
-        showNotification = reinterpret_cast<ShowNotifFn>(reinterpret_cast<void*>(GetProcAddress(h, "showNotification")));
         hudNotice        = reinterpret_cast<HudNoticeFn>(reinterpret_cast<void*>(GetProcAddress(h, "hudNotice")));
         return scriptRegister && scriptUnregister && scriptWait && nativeInit && nativePush64 && nativeCall && getGameBase;
     }
@@ -298,6 +293,7 @@ static constexpr uintptr_t RVA_SCRIPT_NATIVE_LOCK_ACQUIRE = 0x00004B40; // void 
 static constexpr uintptr_t RVA_SCRIPT_NATIVE_LOCK_RELEASE = 0x04D9DAB0; // void __fastcall (void*)
 static constexpr uintptr_t RVA_REMOVE_SCRIPT_RES_GLOBAL   = 0x00BD3130; // void __fastcall (uint16_t resType, int32_t handle)
 static constexpr uintptr_t RVA_CBLIP_SET_STYLE            = 0x02A574D0; // void __fastcall (void* blipObj, uint32_t styleHash)
+static constexpr uintptr_t RVA_CBLIP_ADD_MODIFIER         = 0x00C1BB10; // void __fastcall (void* blipObj, uint32_t modHash)
 static constexpr uintptr_t RVA_MARK_BLIP_DIRTY            = 0x05867390; // void __fastcall (int32_t blipHandle)
 static constexpr uintptr_t RVA_BLIP_GLOBAL_AB18             = 0x0999AB18;
 static constexpr uintptr_t RVA_BLIP_GLOBAL_AB20        = 0x0999AB20;
@@ -913,10 +909,10 @@ struct Config {
     int   starsMelee             = 2;    // Wanted level for melee brawl (1..5)
     int   starsCarjack           = 2;    // Wanted level for carjacking (1..5)
     int   attachDescription      = 1;    // Attach suspect NPC clothing/appearance description when reporting
-    int   notifyMode             = 1;    // 0=off, 1=native GTA VI HUD notice (fallback to overlay), 2=ViceHook toast, 3=legacy overlay
+    int   notifyMode             = 1;    // 0=off, 1=native GTA VI HUD notice
     int   notifyHudType          = 11;   // Native hudNotice type when notify_mode=1 (11=toast, 4=tip)
     int   notifyDurationMs       = 3600; // Visible duration (ms)
-    int   notifyShowDetail       = 0;    // Subtitle toggle (0=pure "他人犯罪行为已上报")
+    int   notifyShowDetail       = 0;    // Subtitle toggle (0=pure "他人犯罪行为已被上报")
     int   notifyCooldownMs       = 5000; // Anti-spam minimum interval between alerts (ms)
     float wantedMapBlipOpacity   = 0.55f;// Area fill opacity override for dot-free style (0=keep default 0.30, 0.15..0.90)
     int   blueCircleScannerAudio = 1;    // 1=pre-arm 2D police dispatch scanner before blue circle spawns
@@ -945,7 +941,12 @@ static void Log(int level, const char* fmt, ...) {
         std::vfprintf(g_logFile, fmt, ap);
         va_end(ap);
         std::fputc('\n', g_logFile);
-        std::fflush(g_logFile);
+        static DWORD s_lastFlushMs = 0;
+        const DWORD fn = GetTickCount();
+        if (s_lastFlushMs == 0 || (fn - s_lastFlushMs) >= 500u) {
+            std::fflush(g_logFile);
+            s_lastFlushMs = fn;
+        }
     }
     ReleaseSRWLockExclusive(&g_logLock);
 }
@@ -1046,7 +1047,7 @@ static void InitPathsAndConfig() {
     g_cfg.starsMelee             = rdInt("stars_melee", 2);
     g_cfg.starsCarjack           = rdInt("stars_carjack", 2);
     g_cfg.attachDescription      = rdInt("attach_description", 1);
-    g_cfg.notifyMode             = rdInt("notify_mode", 1);
+    g_cfg.notifyMode             = (rdInt("notify_mode", 1) != 0) ? 1 : 0;
     g_cfg.notifyHudType          = rdInt("notify_hud_type", 11);
     if (g_cfg.notifyHudType != 4) g_cfg.notifyHudType = 11;
     g_cfg.notifyDurationMs       = rdInt("notify_duration_ms", 3600);
@@ -1133,6 +1134,7 @@ static FnScriptLockOp     g_fnScriptLockAcquire = nullptr;
 static FnScriptLockOp     g_fnScriptLockRelease = nullptr;
 static FnRemoveScriptResourceGlobal g_fnRemoveScriptResourceGlobal = nullptr;
 static FnCBlipSetStyle    g_fnCBlipSetStyle     = nullptr;
+static FnCBlipSetStyle    g_fnCBlipAddModifier  = nullptr;
 static FnMarkBlipDirty    g_fnMarkBlipDirty     = nullptr;
 static FnResolveEntity    g_fnResolve          = nullptr;
 static FnBuildEntityRef   g_fnBuildRef         = nullptr;
@@ -1987,32 +1989,23 @@ static bool RefreshGameLanguage(ULONGLONG now, bool force = false) {
 }
 
 // ============================================================================
-// HUD Alert Notification ("他人犯罪行为已上报" / "NPC Crime Reported")
-//   - Primary (notify_mode=1): Native GTA VI HUD notice via ViceHook hudNotice
+// HUD Alert Notification ("他人犯罪行为已被上报" / "NPC Crime Reported")
+//   - notify_mode=1: Native GTA VI HUD notice via ViceHook hudNotice
 //     (renders inside the game's Scaleform/GFx HUD even under frame-gen safe mode)
-//   - Secondary (notify_mode=2): ViceHook showNotification toast
-//   - Fallback (notify_mode=3 or hudNotice unavailable): ViceHook drawText banner
+//   - notify_mode=0: Off
 // ============================================================================
-struct HudAlertState {
-    bool  active         = false;
-    DWORD startMs        = 0;
-    DWORD durationMs     = 4000;
-    DWORD lastTriggerMs  = 0;
-    char  title[96]      = {};
-    char  subtitle[128]  = {};
-};
-static HudAlertState g_hudAlert;
+static DWORD g_lastNotifyTriggerMs = 0;
 
 static void TriggerCrimeReportedAlert(CrimeKind crime, DWORD now) {
-    if (g_cfg.notifyMode <= 0) return;
-    if (g_hudAlert.lastTriggerMs != 0 &&
-        (now - g_hudAlert.lastTriggerMs) < static_cast<DWORD>(g_cfg.notifyCooldownMs)) {
+    if (g_cfg.notifyMode == 0 || vh::hudNotice == nullptr) return;
+    if (g_lastNotifyTriggerMs != 0 &&
+        (now - g_lastNotifyTriggerMs) < static_cast<DWORD>(g_cfg.notifyCooldownMs)) {
         return;
     }
-    g_hudAlert.lastTriggerMs = now;
+    g_lastNotifyTriggerMs = now;
     RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
     const bool isZh = g_lang.IsChinese();
-    const char* title = isZh ? "他人犯罪行为已上报" : "NPC Crime Reported";
+    const char* title = isZh ? "他人犯罪行为已被上报" : "NPC Crime Reported";
     const char* detail = isZh ? CrimeDetailZh(crime) : CrimeDetailEn(crime);
 
     char msg[160] = {};
@@ -2022,144 +2015,22 @@ static void TriggerCrimeReportedAlert(CrimeKind crime, DWORD now) {
         std::snprintf(msg, sizeof(msg), "%s", title);
     }
 
-    if (g_cfg.notifyMode == 2) {
-        if (vh::showNotification) {
-            vh::showNotification(msg);
-        }
-        return;
+    float durSec = static_cast<float>(g_cfg.notifyDurationMs) / 1000.0f;
+    if (durSec < 1.0f) durSec = 1.0f;
+    if (durSec > 15.0f) durSec = 15.0f;
+    int reqType  = (g_cfg.notifyHudType == 4) ? 4 : 11;
+    int usedType = reqType;
+    uint32_t msgId = vh::hudNotice(reqType, msg, durSec);
+    if (msgId == 0) {
+        int altType = (reqType == 11) ? 4 : 11;
+        msgId = vh::hudNotice(altType, msg, durSec);
+        usedType = altType;
     }
-
-    // Mode 1: Native GTA VI HUD notice via VISE/ViceHook hudNotice (works with Frame Gen / RTX MFG)
-    if (g_cfg.notifyMode == 1 && vh::hudNotice != nullptr) {
-        float durSec = static_cast<float>(g_cfg.notifyDurationMs) / 1000.0f;
-        if (durSec < 1.0f) durSec = 1.0f;
-        if (durSec > 15.0f) durSec = 15.0f;
-        int reqType  = (g_cfg.notifyHudType == 4) ? 4 : 11;
-        int usedType = reqType;
-        uint32_t msgId = vh::hudNotice(reqType, msg, durSec);
-        if (msgId == 0) {
-            int altType = (reqType == 11) ? 4 : 11;
-            msgId = vh::hudNotice(altType, msg, durSec);
-            usedType = altType;
-        }
-        if (msgId != 0) {
-            Log(1, "[ALERT] Native HUD notice (type=%d id=%u dur=%.1fs): %s (%s)",
-                usedType, msgId, durSec, msg, CrimeName(crime));
-            return;
-        }
-        Log(1, "[ALERT] Native hudNotice returned 0 (types 11/4); falling back to ViceHook drawText");
-    }
-
-    // Fallback (notify_mode=1 without working hudNotice, or notify_mode=3): ViceHook overlay banner
-    g_hudAlert.active     = true;
-    g_hudAlert.startMs    = now;
-    g_hudAlert.durationMs = static_cast<DWORD>(g_cfg.notifyDurationMs);
-    std::snprintf(g_hudAlert.title, sizeof(g_hudAlert.title), "%s", title);
-    if (crime != CRIME_NONE) {
-        std::snprintf(g_hudAlert.subtitle, sizeof(g_hudAlert.subtitle), "%s", detail);
+    if (msgId != 0) {
+        Log(1, "[ALERT] Native HUD notice (type=%d id=%u dur=%.1fs): %s (%s)",
+            usedType, msgId, durSec, msg, CrimeName(crime));
     } else {
-        g_hudAlert.subtitle[0] = '\0';
-    }
-    Log(1, "[ALERT] Showing ViceHook banner: %s (%s)", title, CrimeName(crime));
-}
-
-static void RenderCrimeReportedAlert(DWORD now) {
-    if (!g_hudAlert.active) return;
-    DWORD elapsed = now - g_hudAlert.startMs;
-    if (elapsed >= g_hudAlert.durationMs) {
-        g_hudAlert.active = false;
-        return;
-    }
-    if (!vh::drawText) {
-        g_hudAlert.active = false;
-        return;
-    }
-
-    const float dur = static_cast<float>(g_hudAlert.durationMs);
-    const float tMs = static_cast<float>(elapsed);
-    const float fadeInMs  = 450.0f;
-    const float fadeOutMs = 950.0f;
-    const float glowEndMs = 1150.0f;
-
-    // Smooth cubic ease-out fade-in & smoothstep fade-out
-    float alphaF = 1.0f;
-    if (tMs < fadeInMs) {
-        float u = tMs / fadeInMs;
-        float inv = 1.0f - u;
-        alphaF = 1.0f - inv * inv * inv;
-    } else if (tMs > dur - fadeOutMs) {
-        float u = (dur - tMs) / fadeOutMs;
-        if (u < 0.0f) u = 0.0f;
-        alphaF = u * u * (3.0f - 2.0f * u);
-    }
-    if (alphaF < 0.0f) alphaF = 0.0f;
-    if (alphaF > 1.0f) alphaF = 1.0f;
-
-    // Luminous highlight bloom curve: rises sharply with fade-in, peaks around ~380ms, then softly settles
-    float glowF = 0.0f;
-    if (tMs < glowEndMs) {
-        const float peakMs = 380.0f;
-        if (tMs < peakMs) {
-            float u = tMs / peakMs;
-            glowF = u * u * (3.0f - 2.0f * u);
-        } else {
-            float u = (tMs - peakMs) / (glowEndMs - peakMs);
-            float inv = 1.0f - u;
-            glowF = inv * inv;
-        }
-    }
-
-    // VISE ViceHook drawText expects RGBA (0xRRGGBBAA); low byte is alpha.
-    auto makeRgba = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) -> uint32_t {
-        return ((r & 0xFFu) << 24) | ((g & 0xFFu) << 16) | ((b & 0xFFu) << 8) | (a & 0xFFu);
-    };
-
-    // Upper-right position (right-aligned)
-    const float textRightX = 0.968f;
-    const float textY      = 0.140f;
-    const float scale      = 0.025f;
-
-    const char* bannerTitle = (g_hudAlert.title[0] != '\0')
-        ? g_hudAlert.title
-        : (g_lang.IsChinese() ? "他人犯罪行为已上报" : "NPC Crime Reported");
-
-    // Subtle dark drop-shadow for crisp legibility on bright skies
-    uint32_t aShadow = static_cast<uint32_t>(alphaF * 175.0f) & 0xFFu;
-    if (aShadow > 0) {
-        uint32_t shadowCol = makeRgba(0x00u, 0x00u, 0x00u, aShadow);
-        vh::drawText(bannerTitle, textRightX + 0.0013f, textY + 0.0022f, scale, shadowCol, 2);
-    }
-
-    // Soft highlight glow bloom around the text during entrance
-    if (glowF > 0.01f) {
-        uint32_t aGlowOuter = static_cast<uint32_t>(alphaF * glowF * 75.0f) & 0xFFu;
-        uint32_t aGlowInner = static_cast<uint32_t>(alphaF * glowF * 125.0f) & 0xFFu;
-        if (aGlowOuter > 0) {
-            uint32_t glowCol = makeRgba(0xDCu, 0xEEu, 0xFFu, aGlowOuter);
-            vh::drawText(bannerTitle, textRightX - 0.0022f, textY,            scale, glowCol, 2);
-            vh::drawText(bannerTitle, textRightX + 0.0022f, textY,            scale, glowCol, 2);
-            vh::drawText(bannerTitle, textRightX,           textY - 0.0026f,  scale, glowCol, 2);
-            vh::drawText(bannerTitle, textRightX,           textY + 0.0026f,  scale, glowCol, 2);
-        }
-        if (aGlowInner > 0) {
-            uint32_t innerCol = makeRgba(0xFFu, 0xFFu, 0xFFu, aGlowInner);
-            vh::drawText(bannerTitle, textRightX - 0.0010f, textY - 0.0012f,  scale, innerCol, 2);
-            vh::drawText(bannerTitle, textRightX + 0.0010f, textY + 0.0012f,  scale, innerCol, 2);
-        }
-    }
-
-    // Main text: peaks at pure luminous white (0xFFFFFF), settles to crisp light gray-white (0xE8ECF0)
-    uint32_t r = static_cast<uint32_t>(232.0f + 23.0f * glowF);
-    uint32_t g = static_cast<uint32_t>(236.0f + 19.0f * glowF);
-    uint32_t b = static_cast<uint32_t>(242.0f + 13.0f * glowF);
-    uint32_t aText = static_cast<uint32_t>(alphaF * 255.0f) & 0xFFu;
-    uint32_t titleCol = makeRgba(r, g, b, aText);
-    vh::drawText(bannerTitle, textRightX, textY, scale, titleCol, 2);
-
-    if (g_cfg.notifyShowDetail != 0 && g_hudAlert.subtitle[0] != '\0') {
-        uint32_t aSub = static_cast<uint32_t>(alphaF * 200.0f) & 0xFFu;
-        uint32_t subCol = makeRgba(0xD0u, 0xD6u, 0xDCu, aSub);
-        vh::drawText(g_hudAlert.subtitle, textRightX, textY + 0.032f, 0.015f, subCol, 2);
+        Log(1, "[ALERT] Native hudNotice returned 0 (types 11/4): %s (%s)", msg, CrimeName(crime));
     }
 }
 
@@ -2304,7 +2175,8 @@ static CriminalTrack g_track[MAX_SLOTS];
 //   - Cuffed / dead / no longer wanted / suspend / exit: removed cleanly.
 // ============================================================================
 static constexpr uint32_t HASH_PLAYER_WANTED_STYLE_PRIMARY = 0x914F7B04u; // Player native red-blue flashing wanted circle (areaStyle=0xA1446A84)
-static constexpr uint32_t HASH_PLAYER_WANTED_STYLE_SEARCH  = 0xBA51183Du; // Player native solid blue search circle (areaStyle=0x499D7583)
+static constexpr uint32_t HASH_PLAYER_WANTED_STYLE_SEARCH  = 0xBA51183Du; // Player native outer search circle (areaStyle=0x499D7583, paired with 0x291894AD)
+static constexpr uint32_t HASH_PLAYER_WANTED_MOD_SEARCH    = 0x291894ADu; // Native player search/evading modifier (applied to 0xBA51183D outer & 0x914F7B04 inner)
 static constexpr uint32_t HASH_NPC_INCIDENT_STYLE_DEFAULT  = 0x3ED1133Eu; // Engine's default stationary NPC crime-scene blip
 
 struct WantedZoneBlip {
@@ -3022,9 +2894,12 @@ static void ResolveBlipStylesFromTable() {
         const KeyProbe kKeys[] = {
             { "blip_style_area",        HASH_BLIP_STYLE_AREA },
             { "volStyle",               HASH_BLIP_STYLE_VOLUME },
-            { "player_wanted_primary",  HASH_PLAYER_WANTED_STYLE_PRIMARY },
-            { "player_wanted_search",   HASH_PLAYER_WANTED_STYLE_SEARCH },
-            { "blip_style_objective",   HASH_BLIP_STYLE_OBJECTIVE },
+            { "player_wanted_primary",    HASH_PLAYER_WANTED_STYLE_PRIMARY },
+            { "player_wanted_search",     HASH_PLAYER_WANTED_STYLE_SEARCH },
+            { "mod_player_wanted_search", HASH_PLAYER_WANTED_MOD_SEARCH },
+            { "parent_primary_AC3A2A2B",  0xAC3A2A2Bu },
+            { "parent_search_113D8BA9",   0x113D8BA9u },
+            { "blip_style_objective",     HASH_BLIP_STYLE_OBJECTIVE },
             { "BLIP_MODIFIER_FRIENDLY", 0x6414AA9Au },
             { "BLIP_MODIFIER_ENEMY",    0x382616F3u },
             { "blip_modifier_objective",HASH_BLIP_MOD_OBJECTIVE },
@@ -3047,6 +2922,29 @@ static void ResolveBlipStylesFromTable() {
                 Log(1, "[WANTED-BLIP-META] %s(0x%08X): parent=0x%08X excl=0x%08X comps=%u directArea=0x%08X inhArea=0x%08X(inTable=%d)",
                     k.name, k.hash, m.parentHash, m.exclGroup, m.numComps,
                     m.directAreaStyleHash, inhArea, ai.valid ? 1 : 0);
+                if (k.hash == HASH_PLAYER_WANTED_MOD_SEARCH ||
+                    k.hash == HASH_PLAYER_WANTED_STYLE_PRIMARY ||
+                    k.hash == HASH_PLAYER_WANTED_STYLE_SEARCH ||
+                    k.hash == 0xAC3A2A2Bu || k.hash == 0x113D8BA9u) {
+                    const uintptr_t colVt = g_gameBase ? (g_gameBase + RVA_VTABLE_MAP_COLOUR_COMP) : 0u;
+                    for (uint32_t ci = 0; ci < m.numComps && ci < 16u && m.compPtrs != 0u; ++ci) {
+                        uintptr_t comp = 0, vt = 0;
+                        if (SafeReadT(m.compPtrs + static_cast<uintptr_t>(ci) * 8u, comp) && comp && SafeReadT(comp, vt)) {
+                            const unsigned long long vtRva = (g_gameBase && vt >= g_gameBase) ? (vt - g_gameBase) : vt;
+                            if (colVt != 0u && vt == colVt) {
+                                uint32_t cVal = 0;
+                                uint8_t cMask = 0, cRaw = 0;
+                                SafeReadT(comp + 0x08u, cMask);
+                                SafeReadT(comp + 0x10u, cVal);
+                                SafeReadT(comp + 0x14u, cRaw);
+                                Log(1, "[WANTED-BLIP-COMP] %s(0x%08X) [%u] MapColourComp vtRva=0x%llX mask=0x%02X col=0x%08X raw=%u",
+                                    k.name, k.hash, ci, vtRva, static_cast<unsigned>(cMask), cVal, static_cast<unsigned>(cRaw));
+                            } else {
+                                Log(1, "[WANTED-BLIP-COMP] %s(0x%08X) [%u] vtRva=0x%llX", k.name, k.hash, ci, vtRva);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3238,6 +3136,22 @@ static bool SafeSetBlipStyle(int32_t blipHandle, uint32_t styleHash) {
     return false;
 }
 
+static bool SafeAddBlipModifier(int32_t blipHandle, uint32_t modHash) {
+    if (blipHandle == 0 || modHash == 0u) return false;
+    if (Map_BlipAddModifier(blipHandle, modHash)) return true;
+    uintptr_t blipPtr = FindBlipPtrInPool(blipHandle);
+    if (blipPtr != 0 && g_fnCBlipAddModifier && g_fnMarkBlipDirty) {
+        void* lockObj = reinterpret_cast<void*>(g_gameBase + RVA_SCRIPT_NATIVE_LOCK);
+        if (g_fnScriptLockAcquire) g_fnScriptLockAcquire(lockObj);
+        g_fnCBlipAddModifier(reinterpret_cast<void*>(blipPtr), modHash);
+        g_fnMarkBlipDirty(blipHandle);
+        if (g_fnScriptLockRelease) g_fnScriptLockRelease(lockObj);
+        Log(1, "[WANTED-BLIP] Cross-script AddModifier blip=%d mod=0x%08X", blipHandle, modHash);
+        return true;
+    }
+    return false;
+}
+
 // Cross-script-safe blip removal: tries MAP::REMOVE_BLIP first, and if the blip is still alive
 // in the global pool (because a different CGameScriptHandler created it), falls back to
 // Rockstar's global RemoveScriptResourceFromAllHandlers(0x10, handle) under the native lock.
@@ -3256,33 +3170,64 @@ static void SafeRemoveBlip(int32_t& blip) {
     }
 }
 
+static constexpr float RADIUS_BLIP_3D_HEIGHT_Z = 2000.0f; // >= 1000.0f triggers ground-projected 3D occlusion in 0x1414120E8
+
+static bool EnableRadiusBlip3DOcclusion(int32_t blipHandle, float radius) {
+    if (blipHandle == 0 || !g_gameBase || !std::isfinite(radius) || radius < 1.0f) return false;
+    const uintptr_t blip = FindBlipPtrInPool(blipHandle);
+    if (blip == 0) return false;
+    const uintptr_t radiusVt = g_gameBase + RVA_VTABLE_RADIUS_BLIP_TARGET;
+    void* lockObj = reinterpret_cast<void*>(g_gameBase + RVA_SCRIPT_NATIVE_LOCK);
+    if (g_fnScriptLockAcquire) g_fnScriptLockAcquire(lockObj);
+    bool ok = false;
+    uintptr_t target = 0;
+    uintptr_t tvt = 0;
+    if (SafeReadT(blip + 0xB0u, target) && target > 0x10000ULL &&
+        SafeReadT(target, tvt) && tvt == radiusVt) {
+        const float r4[4] = { radius, radius, RADIUS_BLIP_3D_HEIGHT_Z, radius };
+        std::memcpy(reinterpret_cast<void*>(target + 0x30u), r4, sizeof(r4));
+        *reinterpret_cast<uint8_t*>(target + 0x42u) = 1u; // 0x00010302 lookup -> shapeType 3 (3D depth-occluded pass)
+        uint32_t rev = 0;
+        if (SafeReadT(target + 0x14u, rev)) {
+            *reinterpret_cast<uint32_t*>(target + 0x14u) = rev + 1u;
+        }
+        if (g_fnMarkBlipDirty) g_fnMarkBlipDirty(blipHandle);
+        ok = true;
+    }
+    if (g_fnScriptLockRelease) g_fnScriptLockRelease(lockObj);
+    return ok;
+}
+
 static void ApplyWantedBlipVisual(WantedZoneBlip& b, bool wantRed) {
     if (b.blip == 0) return;
     EnsureViseSearchAreaLabel();
     const uint32_t labelHash = GetWantedBlipLabelHash(wantRed);
-    // Dual-ring native player wanted circle (both inner & outer always visible and synced):
-    //   Unspotted / searching (wantRed=false): BOTH outer & inner use 0x3ED1133E (native non-flashing solid blue), label "搜索中"
-    //   Spotted / pursuit     (wantRed=true):  BOTH outer & inner use 0x914F7B04 (native red-blue flashing in sync), label "追捕中"
+    // Dual-ring native player wanted circle (verified from live player 2-star session):
+    //   Unspotted / searching (wantRed=false): outer=0xBA51183D+0x291894AD, inner=0x914F7B04+0x291894AD (native dual-red search circle), label "搜索中"
+    //   Spotted / pursuit     (wantRed=true):  outer=0x914F7B04, inner=0x914F7B04 (native red-blue flashing in sync), label "追捕中"
     if (b.styleHash == HASH_NPC_INCIDENT_STYLE_DEFAULT || b.styleHash == HASH_PLAYER_WANTED_STYLE_SEARCH || b.styleHash == HASH_PLAYER_WANTED_STYLE_PRIMARY) {
-        const uint32_t outerStyle = wantRed ? HASH_PLAYER_WANTED_STYLE_PRIMARY : HASH_NPC_INCIDENT_STYLE_DEFAULT;
-        const uint32_t innerStyle = wantRed ? HASH_PLAYER_WANTED_STYLE_PRIMARY : HASH_NPC_INCIDENT_STYLE_DEFAULT;
-        const int desiredState = wantRed ? 1 : 0;
+        const uint32_t outerStyle    = wantRed ? HASH_PLAYER_WANTED_STYLE_PRIMARY : HASH_PLAYER_WANTED_STYLE_SEARCH;
+        const uint32_t innerStyle    = HASH_PLAYER_WANTED_STYLE_PRIMARY;
+        const bool     wantSearchMod = !wantRed;
+        const int      desiredState  = wantRed ? 1 : 0;
 
         bool innerRecreated = false;
         if (b.innerBlip == 0 || !IsBlipHandleAliveInPool(b.innerBlip)) {
             b.innerBlip = Map_BlipAddForRadius(innerStyle, b.lastX, b.lastY, b.lastZ, b.lastInnerRadius, g_cfg.wantedBlipFlag != 0);
+            if (b.innerBlip != 0) EnableRadiusBlip3DOcclusion(b.innerBlip, b.lastInnerRadius);
             innerRecreated = (b.innerBlip != 0);
         }
         if (!innerRecreated && b.activeColorState == desiredState && b.styleHash == outerStyle) {
             return;
         }
-        if (b.styleHash != outerStyle) {
+        if (b.styleHash != outerStyle || b.activeColorState != desiredState) {
             if (SafeSetBlipStyle(b.blip, outerStyle)) {
                 b.styleHash = outerStyle;
             } else {
                 SafeRemoveBlip(b.blip);
                 b.blip = Map_BlipAddForRadius(outerStyle, b.lastX, b.lastY, b.lastZ, b.lastRadius, g_cfg.wantedBlipFlag != 0);
                 if (b.blip != 0) {
+                    EnableRadiusBlip3DOcclusion(b.blip, b.lastRadius);
                     b.styleHash = outerStyle;
                 } else {
                     if (b.innerBlip != 0) { SafeRemoveBlip(b.innerBlip); b.innerBlip = 0; }
@@ -3291,11 +3236,18 @@ static void ApplyWantedBlipVisual(WantedZoneBlip& b, bool wantRed) {
                     return;
                 }
             }
+            if (wantSearchMod && b.blip != 0) {
+                SafeAddBlipModifier(b.blip, HASH_PLAYER_WANTED_MOD_SEARCH);
+            }
         }
         if (b.innerBlip != 0) {
             if (!SafeSetBlipStyle(b.innerBlip, innerStyle)) {
                 SafeRemoveBlip(b.innerBlip);
                 b.innerBlip = Map_BlipAddForRadius(innerStyle, b.lastX, b.lastY, b.lastZ, b.lastInnerRadius, g_cfg.wantedBlipFlag != 0);
+                if (b.innerBlip != 0) EnableRadiusBlip3DOcclusion(b.innerBlip, b.lastInnerRadius);
+            }
+            if (wantSearchMod && b.innerBlip != 0) {
+                SafeAddBlipModifier(b.innerBlip, HASH_PLAYER_WANTED_MOD_SEARCH);
             }
         }
         b.activeColorState = desiredState;
@@ -3342,12 +3294,14 @@ static int32_t CreateRadiusBlip(float x, float y, float z, float radius, uint32_
     if (!g_blipStylesResolved) ResolveBlipStylesFromTable();
     EnsureViseSearchAreaLabel();
 
-    // Prefer native wanted-circle styles: start with non-flashing solid blue (0x3ED1133E),
+    // Prefer native player wanted-circle styles: start with native search style (0xBA51183D + 0x291894AD),
     // and switch both outer & inner to 0x914F7B04 for synchronized red-blue flashing when spotted.
     if (g_cfg.wantedBlipStyleHash == 0u) {
-        int32_t nativeStyled = Map_BlipAddForRadius(HASH_NPC_INCIDENT_STYLE_DEFAULT, x, y, z, radius, g_cfg.wantedBlipFlag != 0);
+        int32_t nativeStyled = Map_BlipAddForRadius(HASH_PLAYER_WANTED_STYLE_SEARCH, x, y, z, radius, g_cfg.wantedBlipFlag != 0);
         if (nativeStyled != 0) {
-            if (outStyle) *outStyle = HASH_NPC_INCIDENT_STYLE_DEFAULT;
+            EnableRadiusBlip3DOcclusion(nativeStyled, radius);
+            SafeAddBlipModifier(nativeStyled, HASH_PLAYER_WANTED_MOD_SEARCH);
+            if (outStyle) *outStyle = HASH_PLAYER_WANTED_STYLE_SEARCH;
             if (g_searchAreaLabelHash != 0u) {
                 Map_BlipSetTextByHash(nativeStyled, g_searchAreaLabelHash);
             }
@@ -3355,6 +3309,7 @@ static int32_t CreateRadiusBlip(float x, float y, float z, float radius, uint32_
         }
         nativeStyled = Map_BlipAddForRadius(HASH_PLAYER_WANTED_STYLE_PRIMARY, x, y, z, radius, g_cfg.wantedBlipFlag != 0);
         if (nativeStyled != 0) {
+            EnableRadiusBlip3DOcclusion(nativeStyled, radius);
             if (outStyle) *outStyle = HASH_PLAYER_WANTED_STYLE_PRIMARY;
             if (g_searchAreaLabelHash != 0u) {
                 Map_BlipSetTextByHash(nativeStyled, g_searchAreaLabelHash);
@@ -3375,6 +3330,7 @@ static int32_t CreateRadiusBlip(float x, float y, float z, float radius, uint32_
         }
         return 0;
     }
+    EnableRadiusBlip3DOcclusion(b, radius);
     if (g_resolvedAreaMod != 0u) {
         Map_BlipAddModifier(b, g_resolvedAreaMod);
     }
@@ -3469,8 +3425,6 @@ static int RecordSuppressedNativeBlip(int32_t h) {
 // near our active dual-ring wanted circle so the two blips never overlap on the map.
 static void SuppressNativeNpcCrimeSceneBlips(int playerWL, DWORD now) {
     static DWORD s_lastScanMs = 0;
-    static int32_t s_diagPlayerBlips[8] = {};
-    static int s_playerBlipDiagCount = 0;
     bool anyActive = false;
     for (int k = 0; k < MAX_WANTED_BLIPS; ++k) {
         if (g_zoneBlips[k].blip != 0) {
@@ -3478,7 +3432,7 @@ static void SuppressNativeNpcCrimeSceneBlips(int playerWL, DWORD now) {
             break;
         }
     }
-    if ((!anyActive && !(playerWL > 0 && s_playerBlipDiagCount < 8)) || !g_gameBase) {
+    if (!anyActive || !g_gameBase) {
         s_lastScanMs = 0;
         return;
     }
@@ -3550,27 +3504,8 @@ static void SuppressNativeNpcCrimeSceneBlips(int playerWL, DWORD now) {
             continue;
         }
 
-        // Never touch native blips while the player themselves is wanted (read-only diag only).
+        // Never touch native blips while the player themselves is wanted.
         if (playerWL > 0) {
-            if (s_playerBlipDiagCount < 8 && target > 0x10000ULL) {
-                uintptr_t tvt = 0;
-                if (SafeReadT(target, tvt) && tvt == radiusVt) {
-                    float rad = 0.0f;
-                    SafeReadT(target + 0x30u, rad);
-                    if (style == HASH_PLAYER_WANTED_STYLE_PRIMARY || style == HASH_PLAYER_WANTED_STYLE_SEARCH ||
-                        style == HASH_NPC_INCIDENT_STYLE_DEFAULT || style == 0xAC3A2A2Bu || style == 0x113D8BA9u ||
-                        rad >= 40.0f) {
-                        bool seenDiag = false;
-                        for (int d = 0; d < s_playerBlipDiagCount; ++d) {
-                            if (s_diagPlayerBlips[d] == handle) { seenDiag = true; break; }
-                        }
-                        if (!seenDiag) {
-                            s_diagPlayerBlips[s_playerBlipDiagCount++] = handle;
-                            Log(1, "[PLAYER-WANTED-BLIP-DIAG] handle=%d style=0x%08X r=%.1f", handle, style, rad);
-                        }
-                    }
-                }
-            }
             continue;
         }
         if (IsSuppressedNativeBlip(handle)) continue;
@@ -3893,8 +3828,9 @@ static bool UpdateRadiusBlipInPlace(int32_t blipHandle, float newRadius) {
     if (!SafeReadT(blip + 0xB0u, target) || target <= 0x10000ULL) return false;
     uintptr_t tvt = 0;
     if (!SafeReadT(target, tvt) || tvt != radiusVt) return false;
-    float r4[4] = { newRadius, newRadius, newRadius, newRadius };
+    float r4[4] = { newRadius, newRadius, RADIUS_BLIP_3D_HEIGHT_Z, newRadius };
     std::memcpy(reinterpret_cast<void*>(target + 0x30u), r4, sizeof(r4));
+    *reinterpret_cast<uint8_t*>(target + 0x42u) = 1u;
     return true;
 }
 
@@ -4284,6 +4220,12 @@ static bool EnsureNpcLawComponents(uintptr_t pedObj, uint32_t rawSlot) {
     if (!SafeReadT(g_gameBase + RVA_PED_ECS_MGR, ecsMgr) || !ecsMgr) return false;
 
     if (!g_fnHasC4A(rawSlot)) {
+        uint32_t c4aUsedNow = 0, c4aCapNow = 0;
+        if (ReadC4APoolUsage(c4aUsedNow, c4aCapNow) && c4aCapNow > 4u && (c4aUsedNow + 4u) >= c4aCapNow) {
+            Log(1, "[ATTACH-C4A] Skip attach slot=%u: C4A pool near capacity (%u/%u)",
+                rawSlot & 0x1FFFFu, c4aUsedNow, c4aCapNow);
+            return false;
+        }
         void* c4a = g_fnAttachC4A(ecsMgr, reinterpret_cast<void*>(pedObj));
         if (!c4a) return false;
         // Exact flag set by LAW::REPORT_CRIME @ 0x143E99CA2
@@ -4379,6 +4321,90 @@ static int RandIntInclusive(int lo, int hi) {
     return lo + static_cast<int>(NextReportRand64() % span);
 }
 
+static void ReloadRuntimeConfig() {
+    if (!g_iniPath[0]) return;
+    auto rdInt = [](const char* key, int def) -> int {
+        return static_cast<int>(GetPrivateProfileIntA("NpcCrimeReport", key, def, g_iniPath));
+    };
+    auto rdFloat = [](const char* key, float def) -> float {
+        char buf[64] = {};
+        GetPrivateProfileStringA("NpcCrimeReport", key, "", buf, sizeof(buf), g_iniPath);
+        if (!buf[0]) return def;
+        char* end = nullptr;
+        float v = std::strtof(buf, &end);
+        return (end != buf && std::isfinite(v)) ? v : def;
+    };
+
+    g_cfg.reportShooting           = rdInt("report_shooting", g_cfg.reportShooting);
+    g_cfg.reportMelee              = rdInt("report_melee", g_cfg.reportMelee);
+    g_cfg.reportCarjack            = rdInt("report_carjack", g_cfg.reportCarjack);
+    g_cfg.allowReportWhenPlayerWanted = rdInt("allow_report_when_player_wanted", g_cfg.allowReportWhenPlayerWanted);
+    g_cfg.oneBlueCircleAtATime     = rdInt("one_blue_circle_at_a_time", g_cfg.oneBlueCircleAtATime);
+    g_cfg.reportChancePercent      = rdInt("report_chance_percent", g_cfg.reportChancePercent);
+    g_cfg.reportDelayMinMs         = rdInt("report_delay_min_ms", g_cfg.reportDelayMinMs);
+    g_cfg.reportDelayMaxMs         = rdInt("report_delay_max_ms", g_cfg.reportDelayMaxMs);
+    g_cfg.postCircleCooldownMs     = rdInt("post_circle_cooldown_ms", g_cfg.postCircleCooldownMs);
+    g_cfg.starsShooting            = rdInt("stars_shooting", g_cfg.starsShooting);
+    g_cfg.starsMelee               = rdInt("stars_melee", g_cfg.starsMelee);
+    g_cfg.starsCarjack             = rdInt("stars_carjack", g_cfg.starsCarjack);
+    g_cfg.witnessRadius            = rdFloat("witness_radius", g_cfg.witnessRadius);
+    g_cfg.gunWitnessRadius         = rdFloat("gun_witness_radius", g_cfg.gunWitnessRadius);
+    g_cfg.witnessRequireLos        = rdInt("witness_require_los", g_cfg.witnessRequireLos);
+    g_cfg.wantedMapBlipEnabled     = rdInt("wanted_map_blip_enabled", g_cfg.wantedMapBlipEnabled);
+    g_cfg.wantedMapBlipRadius      = rdFloat("wanted_map_blip_radius", g_cfg.wantedMapBlipRadius);
+    g_cfg.wantedMapBlipOpacity     = rdFloat("wanted_map_blip_opacity", g_cfg.wantedMapBlipOpacity);
+    g_cfg.notifyMode               = (rdInt("notify_mode", g_cfg.notifyMode) != 0) ? 1 : 0;
+    g_cfg.notifyHudType            = rdInt("notify_hud_type", g_cfg.notifyHudType);
+    if (g_cfg.notifyHudType != 4) g_cfg.notifyHudType = 11;
+    g_cfg.notifyShowDetail         = rdInt("notify_show_detail", g_cfg.notifyShowDetail);
+    g_cfg.blueCircleScannerAudio   = rdInt("blue_circle_scanner_audio", g_cfg.blueCircleScannerAudio);
+    g_cfg.missionGuardEnabled      = rdInt("mission_guard_enabled", g_cfg.missionGuardEnabled);
+    g_cfg.missionGuardResumeDelayMs = rdInt("mission_guard_resume_delay_ms", g_cfg.missionGuardResumeDelayMs);
+    g_cfg.filterPop7Peds           = rdInt("filter_pop7_peds", g_cfg.filterPop7Peds);
+    g_cfg.meleeMinDamage           = rdInt("melee_min_damage", g_cfg.meleeMinDamage);
+    const int newLogLevel          = rdInt("log_level", g_cfg.logLevel);
+
+    if (g_cfg.reportChancePercent < 0)   g_cfg.reportChancePercent = 0;
+    if (g_cfg.reportChancePercent > 100) g_cfg.reportChancePercent = 100;
+    if (g_cfg.reportDelayMinMs < 500)    g_cfg.reportDelayMinMs = 500;
+    if (g_cfg.reportDelayMinMs > 30000)  g_cfg.reportDelayMinMs = 30000;
+    if (g_cfg.reportDelayMaxMs < g_cfg.reportDelayMinMs) g_cfg.reportDelayMaxMs = g_cfg.reportDelayMinMs;
+    if (g_cfg.reportDelayMaxMs > 60000)  g_cfg.reportDelayMaxMs = 60000;
+    if (g_cfg.postCircleCooldownMs < 0)  g_cfg.postCircleCooldownMs = 0;
+    if (g_cfg.wantedMapBlipRadius < 10.0f)  g_cfg.wantedMapBlipRadius = 10.0f;
+    if (g_cfg.wantedMapBlipRadius > 150.0f) g_cfg.wantedMapBlipRadius = 150.0f;
+    if (g_cfg.wantedMapBlipOpacity > 0.0f) {
+        if (g_cfg.wantedMapBlipOpacity < 0.15f) g_cfg.wantedMapBlipOpacity = 0.15f;
+        if (g_cfg.wantedMapBlipOpacity > 0.90f) g_cfg.wantedMapBlipOpacity = 0.90f;
+    }
+    if (g_cfg.meleeMinDamage < 0)   g_cfg.meleeMinDamage = 0;
+    if (g_cfg.meleeMinDamage > 100) g_cfg.meleeMinDamage = 100;
+    if (g_cfg.missionGuardResumeDelayMs < 0)     g_cfg.missionGuardResumeDelayMs = 0;
+    if (g_cfg.missionGuardResumeDelayMs > 10000) g_cfg.missionGuardResumeDelayMs = 10000;
+    g_missionGuard.enabled = g_cfg.missionGuardEnabled != 0;
+    g_missionGuard.resumeDelayMs = static_cast<DWORD>(g_cfg.missionGuardResumeDelayMs);
+
+    AcquireSRWLockExclusive(&g_logLock);
+    if (newLogLevel > 0 && !g_logFile) {
+        char tmp[MAX_PATH] = {};
+        if (GetTempPathA(MAX_PATH, tmp) > 0) {
+            char logPath[MAX_PATH] = {};
+            std::snprintf(logPath, sizeof(logPath), "%sNpcCrimeReport.log", tmp);
+            g_logFile = std::fopen(logPath, "a");
+        }
+    } else if (newLogLevel <= 0 && g_logFile) {
+        std::fflush(g_logFile);
+        std::fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+    g_cfg.logLevel = newLogLevel;
+    ReleaseSRWLockExclusive(&g_logLock);
+
+    Log(1, "[SETTINGS] Hot-reloaded NpcCrimeReport.ini (pop7=%d guard=%d chance=%d%% blip=%d logLevel=%d)",
+        g_cfg.filterPop7Peds, g_cfg.missionGuardEnabled, g_cfg.reportChancePercent,
+        g_cfg.wantedMapBlipEnabled, g_cfg.logLevel);
+}
+
 static void ScriptMain() {
     Log(1, "=== NpcCrimeReport v1.20.3 started (witnessR=%.0fm gunR=%.0fm witLos=%d oneCircle=%d postCD=%dms meleeConfirm=%dms meleeMinDmg=%d stars=%d/%d patch=%d recogPatch=%d clamp1Star=%d nativeReport=%d dispCoords=%d fallback=%d delay=%d-%dms chance=%d%% missCD=%dms notify=%d hudNotice=%d hudType=%d scanner=%d copSpot=%d/%.0fm/los=%d initSpot=%d/%dms mapBlip=%d/%.1fm/%dms/%dms flag=%d blipOp=%.2f filterPop7=%d) ===",
         g_cfg.witnessRadius, g_cfg.gunWitnessRadius, g_cfg.witnessRequireLos,
@@ -4412,7 +4438,6 @@ static void ScriptMain() {
     bool loggedFirstPeds      = false;
     bool wasBlueCircleBusy    = false;
     uintptr_t playerVt        = 0;
-    DWORD lastScanMs          = 0;
     DWORD lastStatsLog        = GetTickCount();
     DWORD lastBlueCircleClear = 0;
     DWORD reportLockUntilMs   = 0;
@@ -4440,7 +4465,7 @@ static void ScriptMain() {
                     g_missionGuard.lastMissionFlag ? 1 : 0,
                     g_missionGuard.lastPedSwap ? 1 : 0,
                     g_missionGuard.lastCutscene ? 1 : 0);
-                g_hudAlert = HudAlertState{};
+                g_lastNotifyTriggerMs = 0;
                 ClearAllWantedZoneBlips("mission_suspend");
                 UninstallAllEnginePatches();
                 g_threatClampActive.store(false, std::memory_order_release);
@@ -4456,7 +4481,7 @@ static void ScriptMain() {
                 lastStatsLog = GetTickCount();
             } else if (mt == mission_guard::kExited) {
                 Log(1, "[MISSION-GUARD] RESUME flag=0 — NpcCrimeReport resuming fresh");
-                g_hudAlert = HudAlertState{};
+                g_lastNotifyTriggerMs = 0;
                 if (g_cfg.enableWitnessFeedPatch || g_cfg.enablePoliceRecogPatches || g_cfg.enableNpcDynamicRadiusPatch) {
                     if (!InstallAllEnginePatches()) {
                         g_enginePatchRetryPending = true;
@@ -4474,7 +4499,6 @@ static void ScriptMain() {
                 lastStatsLog = GetTickCount();
             }
             if (g_missionGuard.IsSuspended()) {
-                g_hudAlert.active = false;
                 // If an atomic uninstall failed at the entry edge (e.g. transient
                 // VirtualProtect failure), retry about once per second while suspended.
                 if (AnyEnginePatchInstalled()) {
@@ -4498,25 +4522,17 @@ static void ScriptMain() {
                 if (InstallAllEnginePatches()) g_enginePatchRetryPending = false;
             }
         }
-        // When the right-side HUD banner is active, render every frame (WAIT 0)
-        // for smooth, zero-flicker fade; otherwise sleep full tickMs.
-        if (g_hudAlert.active) {
-            vh::scriptWait(0);
-            DWORD frameNow = GetTickCount();
-            RenderCrimeReportedAlert(frameNow);
-            if ((frameNow - lastScanMs) < static_cast<DWORD>(g_cfg.tickMs)) {
-                continue;
-            }
-        } else {
-            vh::scriptWait(static_cast<DWORD>(g_cfg.tickMs));
-        }
+        vh::scriptWait(static_cast<DWORD>(g_cfg.tickMs));
         if (!g_cfg.enabled) continue;
         static LARGE_INTEGER s_qpcFreq{};
         if (s_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&s_qpcFreq);
         LARGE_INTEGER qpcTickStart{};
         QueryPerformanceCounter(&qpcTickStart);
-        lastScanMs = GetTickCount();
-        fast_mem::BeginTick(lastScanMs);
+        fast_mem::BeginTick(GetTickCount());
+        static uint32_t s_peoSettingsSeq = 0;
+        if (PeoSettingsCoord::PollModuleChanged(PeoSettingsCoord::MOD_NPC_CRIME, s_peoSettingsSeq)) {
+            ReloadRuntimeConfig();
+        }
 
         PoolMeta pp{};
         if (!ReadPoolMeta(RVA_PED_POOL, pp)) continue;
@@ -4593,7 +4609,8 @@ static void ScriptMain() {
         int nSnaps     = 0;
         int nCops      = 0;
         int nCriminals = 0;
-        int nNpcWithC4A = 0;
+        int nNpcWithC4A  = 0;
+        int nActiveNpcC4A = 0;
 
         uint8_t seenSlot[MAX_SLOTS] = {};
         uint32_t limit = pp.count < MAX_SLOTS ? pp.count : MAX_SLOTS;
@@ -4608,6 +4625,12 @@ static void ScriptMain() {
             UpdatePedHealthTrack(g_playerHpTrack, playerPed, GetEntityHealth(playerPed), now);
         }
         bool clearPlayerLastDamageThisScan = false;
+
+        float maxScanR = (g_cfg.gunWitnessRadius > g_cfg.witnessRadius) ? g_cfg.gunWitnessRadius : g_cfg.witnessRadius;
+        maxScanR += 20.0f;
+        if (maxScanR < 65.0f) maxScanR = 65.0f;
+        if (maxScanR > 120.0f) maxScanR = 120.0f;
+        const float maxScanR2 = maxScanR * maxScanR;
 
         bool anyMeleePass2Candidate = false;
         for (uint32_t i = 0; i < limit && nSnaps < MAX_PEDS; ++i) {
@@ -4644,6 +4667,11 @@ static void ScriptMain() {
                 if (i < 1024u) g_slotArmedFirearm[i].store(false, std::memory_order_relaxed);
                 continue;
             }
+            uint8_t f37 = 0;
+            if (SafeReadT(pedObj + 0x37, f37) && (f37 & 1u) != 0) {
+                if (i < 1024u) g_slotArmedFirearm[i].store(false, std::memory_order_relaxed);
+                continue;
+            }
             bool preCop = false;
             bool preCopKnown = false;
             if (g_fnGetLawComp && g_fnIsPedACop) {
@@ -4665,7 +4693,7 @@ static void ScriptMain() {
                 const float pdx = pos[0] - playerPos[0];
                 const float pdy = pos[1] - playerPos[1];
                 const float pdz = pos[2] - playerPos[2];
-                if ((pdx * pdx + pdy * pdy + pdz * pdz) > (120.0f * 120.0f)) {
+                if ((pdx * pdx + pdy * pdy + pdz * pdz) > maxScanR2) {
                     if (i < 1024u) g_slotArmedFirearm[i].store(false, std::memory_order_relaxed);
                     continue;
                 }
@@ -4749,17 +4777,6 @@ static void ScriptMain() {
                 continue;
             }
 
-            if (!reportingBlocked && g_cfg.reportMelee && g_cfg.meleeMinDamage > 0 && i < MAX_SLOTS) {
-                bool nearPlayer = true;
-                if (hasPlayerPos) {
-                    float pdx = pos[0] - playerPos[0], pdy = pos[1] - playerPos[1], pdz = pos[2] - playerPos[2];
-                    nearPlayer = (pdx * pdx + pdy * pdy + pdz * pdz) <= (100.0f * 100.0f);
-                }
-                if (nearPlayer) {
-                    UpdatePedHealthTrack(g_hpTrack[i], ref, GetEntityHealth(ref), now);
-                }
-            }
-
             s.relCur = relCurFetched ? relCur : GetPedRelGroup(ref);
             s.relDef = 0; // fetched lazily only when a crime triggers witness filtering
             s.hasC4A = hasC4AFast;
@@ -4775,7 +4792,14 @@ static void ScriptMain() {
             if (i < 1024u) {
                 g_slotArmedFirearm[i].store(s.hasC4A && getArmedFirearm(), std::memory_order_relaxed);
             }
-            if (s.hasC4A) ++nNpcWithC4A;
+            if (s.hasC4A) {
+                ++nNpcWithC4A;
+                const bool hasPendingWit = (g_track[i].ref == ref && g_track[i].firstWitnessMs != 0 &&
+                                            (now - g_track[i].lastCrimeMs) <= 20000u);
+                if (hasPendingWit || GetPedWantedLevel(ref) > 0 || IsLawIncidentActive(ref)) {
+                    ++nActiveNpcC4A;
+                }
+            }
 
             CriminalTrack& tr = g_track[i];
             if (tr.ref != ref) {
@@ -4794,84 +4818,92 @@ static void ScriptMain() {
                 } else if (g_cfg.reportArmedCombat && getArmedFirearm() &&
                            (IsPedInCombat(ref) || GetIsTaskActive(ref, TASK_ID_COMBAT))) {
                     ck = CRIME_ARMED_COMBAT;
-                } else if (g_cfg.reportMelee && !IsPedFleeing(ref) &&
-                           !IsPedInAnyVehicle(ref)) {
-                    // Signal A: active melee combat lock against ANY human non-cop target (NPC or player)
-                    bool hitConfirmed = false;
+                } else if (g_cfg.reportMelee) {
+                    // Check melee combat FIRST so 98%+ peaceful peds skip IsPedFleeing & IsPedInAnyVehicle.
                     const bool inMeleeCombat = IsPedInMeleeCombat(ref);
-                    // INVARIANT: GET_MELEE_TARGET_FOR_PED faults (0xC0000005) unless IS_PED_IN_MELEE_COMBAT is true.
-                    EntityRef meleeTarget{};
-                    if (inMeleeCombat) {
-                        meleeTarget = GetMeleeTargetForPed(ref);
-                        EntityRef mTarget = meleeTarget;
-                        if (!(mTarget == playerPed && playerInVehicleForMelee) &&
-                            mTarget.Valid() && mTarget != ref && DoesEntityExist(mTarget) &&
-                            !IsPedACop(mTarget) && IsPedHuman(mTarget)) {
-                            bool targetAlive = !IsPedDeadOrDying(mTarget);
-                            bool targetHit   = HasEntityBeenDamagedByEntity(mTarget, ref);
-                            if (targetAlive || targetHit) {
-                                bool closeEnough = true;
-                                float tPos[3] = {};
-                                if (GetEntityCoords(mTarget, tPos)) {
-                                    float dx = tPos[0] - pos[0], dy = tPos[1] - pos[1], dz = tPos[2] - pos[2];
-                                    if ((dx * dx + dy * dy + dz * dz) > meleeMaxDistSq) {
-                                        closeEnough = false;
-                                    }
-                                }
-                                if (closeEnough && targetHit) {
-                                    bool realDmg = VerifyRealMeleeDamage(mTarget, UINT32_MAX, playerPed, now, !targetAlive);
-                                    if (mTarget != playerPed) {
-                                        ClearEntityLastDamageEntity(mTarget);
-                                    }
-                                    if (realDmg) {
-                                        activeMelee  = true;
-                                        hitConfirmed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Signal B (player target): require active melee state pointing at the player;
-                    // ignore bare damage/combat records (vehicle collisions).
-                    if (!activeMelee && !playerInVehicleForMelee && hasPlayerPos &&
-                        playerPed.Valid() && !getArmedFirearm()) {
+                    float dPlayerSq = 1e30f;
+                    if (hasPlayerPos && playerPed.Valid()) {
                         float dx = playerPos[0] - pos[0], dy = playerPos[1] - pos[1], dz = playerPos[2] - pos[2];
-                        float d2 = dx * dx + dy * dy + dz * dz;
-                        if (d2 <= meleeMaxDistSq) {
-                            bool meleeTargetsPlayer = inMeleeCombat && meleeTarget.Valid() && meleeTarget == playerPed;
-                            bool inCombatPlayer = inMeleeCombat && IsPedInCombatWith(ref, playerPed);
-                            bool hitPlayer = (d2 <= 5.0f * 5.0f) && HasEntityBeenDamagedByEntity(playerPed, ref);
-                            bool meleeEvidenceOnPlayer =
-                                meleeTargetsPlayer ||
-                                (inMeleeCombat && d2 <= 4.5f * 4.5f && inCombatPlayer);
-                            bool realDmg = hitPlayer && VerifyRealMeleeDamage(playerPed, UINT32_MAX, playerPed, now, IsPedDeadOrDying(playerPed));
-                            // Clear non-melee damage noise and 0-HP shoves; leave verified real melee hits for PoliceAiFix.
-                            if (hitPlayer && (!meleeEvidenceOnPlayer || !realDmg)) clearPlayerLastDamageThisScan = true;
-                            if (meleeEvidenceOnPlayer && realDmg) {
-                                activeMelee  = true;
-                                hitConfirmed = true;
+                        dPlayerSq = dx * dx + dy * dy + dz * dz;
+                    }
+                    const bool checkPlayerNoise = (!playerInVehicleForMelee && hasPlayerPos &&
+                                                   playerPed.Valid() && dPlayerSq <= (5.0f * 5.0f));
+                    if ((inMeleeCombat || checkPlayerNoise) &&
+                        !IsPedFleeing(ref) && !IsPedInAnyVehicle(ref)) {
+                        // Signal A: active melee combat lock against ANY human non-cop target (NPC or player)
+                        bool hitConfirmed = false;
+                        // INVARIANT: GET_MELEE_TARGET_FOR_PED faults (0xC0000005) unless IS_PED_IN_MELEE_COMBAT is true.
+                        EntityRef meleeTarget{};
+                        if (inMeleeCombat) {
+                            meleeTarget = GetMeleeTargetForPed(ref);
+                            EntityRef mTarget = meleeTarget;
+                            if (!(mTarget == playerPed && playerInVehicleForMelee) &&
+                                mTarget.Valid() && mTarget != ref && DoesEntityExist(mTarget) &&
+                                !IsPedACop(mTarget) && IsPedHuman(mTarget)) {
+                                bool targetAlive = !IsPedDeadOrDying(mTarget);
+                                bool targetHit   = HasEntityBeenDamagedByEntity(mTarget, ref);
+                                if (targetAlive || targetHit) {
+                                    bool closeEnough = true;
+                                    float tPos[3] = {};
+                                    if (GetEntityCoords(mTarget, tPos)) {
+                                        float dx = tPos[0] - pos[0], dy = tPos[1] - pos[1], dz = tPos[2] - pos[2];
+                                        if ((dx * dx + dy * dy + dz * dz) > meleeMaxDistSq) {
+                                            closeEnough = false;
+                                        }
+                                    }
+                                    if (closeEnough && targetHit) {
+                                        bool realDmg = VerifyRealMeleeDamage(mTarget, UINT32_MAX, playerPed, now, !targetAlive);
+                                        if (mTarget != playerPed) {
+                                            ClearEntityLastDamageEntity(mTarget);
+                                        }
+                                        if (realDmg) {
+                                            activeMelee  = true;
+                                            hitConfirmed = true;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    if (activeMelee) {
-                        if (tr.meleeFirstSeenMs == 0 || (now - tr.meleeLastSeenMs) > 2500) {
-                            tr.meleeFirstSeenMs = now;
-                            tr.meleeTicks = 1;
-                        } else {
-                            ++tr.meleeTicks;
+                        // Signal B (player target): require active melee state pointing at the player;
+                        // ignore bare damage/combat records (vehicle collisions).
+                        if (!activeMelee && !playerInVehicleForMelee && hasPlayerPos &&
+                            playerPed.Valid() && !getArmedFirearm()) {
+                            if (dPlayerSq <= meleeMaxDistSq) {
+                                bool meleeTargetsPlayer = inMeleeCombat && meleeTarget.Valid() && meleeTarget == playerPed;
+                                bool inCombatPlayer = inMeleeCombat && IsPedInCombatWith(ref, playerPed);
+                                bool hitPlayer = (dPlayerSq <= 5.0f * 5.0f) && HasEntityBeenDamagedByEntity(playerPed, ref);
+                                bool meleeEvidenceOnPlayer =
+                                    meleeTargetsPlayer ||
+                                    (inMeleeCombat && dPlayerSq <= 4.5f * 4.5f && inCombatPlayer);
+                                bool realDmg = hitPlayer && VerifyRealMeleeDamage(playerPed, UINT32_MAX, playerPed, now, IsPedDeadOrDying(playerPed));
+                                // Clear non-melee damage noise and 0-HP shoves; leave verified real melee hits for PoliceAiFix.
+                                if (hitPlayer && (!meleeEvidenceOnPlayer || !realDmg)) clearPlayerLastDamageThisScan = true;
+                                if (meleeEvidenceOnPlayer && realDmg) {
+                                    activeMelee  = true;
+                                    hitConfirmed = true;
+                                }
+                            }
                         }
-                        tr.meleeLastSeenMs = now;
 
-                        // Require confirmed melee hit with actual victim HP loss (ignore non-damaging shoves / sports).
-                        if (hitConfirmed) {
-                            ck = CRIME_MELEE;
+                        if (activeMelee) {
+                            if (tr.meleeFirstSeenMs == 0 || (now - tr.meleeLastSeenMs) > 2500) {
+                                tr.meleeFirstSeenMs = now;
+                                tr.meleeTicks = 1;
+                            } else {
+                                ++tr.meleeTicks;
+                            }
+                            tr.meleeLastSeenMs = now;
+
+                            // Require confirmed melee hit with actual victim HP loss (ignore non-damaging shoves / sports).
+                            if (hitConfirmed) {
+                                ck = CRIME_MELEE;
+                            }
+                        } else if (inMeleeCombat && !getArmedFirearm()) {
+                            // Candidate for NPC-vs-NPC melee fallback when meleeTarget was empty
+                            s.inMeleePass2 = true;
+                            anyMeleePass2Candidate = true;
                         }
-                    } else if (inMeleeCombat && !getArmedFirearm()) {
-                        // Candidate for NPC-vs-NPC melee fallback when meleeTarget was empty
-                        s.inMeleePass2 = true;
-                        anyMeleePass2Candidate = true;
                     }
                 }
             }
@@ -5363,16 +5395,17 @@ static void ScriptMain() {
                             crim.slot, CrimeName(crim.crime), witnessCount, inVehicleWitnessCount,
                             static_cast<unsigned>(effDelay));
                     }
-                } else if (!crim.hasC4A && nNpcWithC4A < safeNpcC4ACap) {
+                } else if (!crim.hasC4A && nActiveNpcC4A < safeNpcC4ACap) {
                     if (EnsureNpcLawComponents(crim.pedObj, crim.rawSlot)) {
                         crim.hasC4A = true;
                         tr.attachedByMod  = true;
                         tr.firstWitnessMs = now; // Wait the rolled random delay before fallback report
                         ++nNpcWithC4A;
+                        ++nActiveNpcC4A;
                         ++totalAttached;
-                        Log(1, "[ATTACH-C4A] slot=%u crime=%s witnesses=%d inVeh=%d rel=0x%08X npcC4A=%d/%d delay=%ums",
+                        Log(1, "[ATTACH-C4A] slot=%u crime=%s witnesses=%d inVeh=%d rel=0x%08X npcC4A=%d/%d(total=%d) delay=%ums",
                             crim.slot, CrimeName(crim.crime), witnessCount, inVehicleWitnessCount, crim.relDef,
-                            nNpcWithC4A, safeNpcC4ACap, static_cast<unsigned>(effDelay));
+                            nActiveNpcC4A, safeNpcC4ACap, nNpcWithC4A, static_cast<unsigned>(effDelay));
                     } else {
                         tr.chosenDelayMs   = 0;
                         tr.witnessRefCount = 0;
@@ -5625,6 +5658,7 @@ BOOL WINAPI DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         g_fnScriptLockRelease       = reinterpret_cast<FnScriptLockOp>(g_gameBase + RVA_SCRIPT_NATIVE_LOCK_RELEASE);
         g_fnRemoveScriptResourceGlobal = reinterpret_cast<FnRemoveScriptResourceGlobal>(g_gameBase + RVA_REMOVE_SCRIPT_RES_GLOBAL);
         g_fnCBlipSetStyle              = reinterpret_cast<FnCBlipSetStyle>(g_gameBase + RVA_CBLIP_SET_STYLE);
+        g_fnCBlipAddModifier           = reinterpret_cast<FnCBlipSetStyle>(g_gameBase + RVA_CBLIP_ADD_MODIFIER);
         g_fnMarkBlipDirty              = reinterpret_cast<FnMarkBlipDirty>(g_gameBase + RVA_MARK_BLIP_DIRTY);
         g_fnThreshold               = reinterpret_cast<FnWantedThreshold>(g_gameBase + RVA_WANTED_THRESHOLD);
         g_fnCrimeDescHash = reinterpret_cast<FnResolveCrimeHash>(g_gameBase + RVA_CRIME_DESC_HASH);
@@ -5653,6 +5687,7 @@ BOOL WINAPI DllMain(HMODULE hMod, DWORD reason, LPVOID) {
             vh::scriptUnregister(hMod);
         }
         g_scanner.Shutdown(false);
+        PeoSettingsCoord::Shutdown();
         UninstallEnqueueThreatHook();
         UninstallAllEnginePatches();
         FreeCompanionSafeHasC4AStub();

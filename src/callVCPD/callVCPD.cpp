@@ -32,6 +32,8 @@
 #include <vise/game_ui.hpp>
 #include "../common/BlueCircleScanner.h"
 #include "../common/GameLanguage.h"
+#include "../common/PeoSettingsCoord.h"
+#include "../common/SafeEntityRelease.h"
 
 // ============================================================================
 // Basic Types
@@ -477,12 +479,17 @@ static inline bool NativeGetClosestFirePos(const Vec3& pos, Vec3& outPos) {
     return ok;
 }
 
+static void SafeReleaseEntityFallback(uint64_t refLo, uint64_t refHi);
+
 static inline void NativeSetEntityAsNoLongerNeeded(EntityRef e) {
     if (!e.Valid()) return;
     EntityRef copy = e;
     vh::nativeInit(N_SET_ENTITY_AS_NO_LONGER_NEEDED);
     vh::nativePush64(reinterpret_cast<uint64_t>(&copy));
     vh::nativeCall();
+    if ((copy.lo | copy.hi) != 0ULL) {
+        SafeReleaseEntityFallback(e.lo, e.hi);
+    }
 }
 
 static inline void NativeSetEntityVisible(const EntityRef& e, bool vis) {
@@ -1015,6 +1022,9 @@ static void DestroyVirtualAnchor(EntityRef& e) {
             vh::nativePush64(reinterpret_cast<uint64_t>(&tmp2));
             vh::nativeCall();
         }
+        if (DoesEntityExist(e)) {
+            SafeReleaseEntityFallback(e.lo, e.hi);
+        }
     }
     e = {0, 0};
 }
@@ -1052,11 +1062,9 @@ static void Log(const char* fmt, ...) {
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
-    if (vh::logLine) {
-        vh::logLine(buf);
-    }
     AcquireSRWLockExclusive(&g_logLock);
     if (g_logFile) {
+        if (vh::logLine) vh::logLine(buf);
         SYSTEMTIME st{};
         GetLocalTime(&st);
         std::fprintf(g_logFile, "[%02u:%02u:%02u.%03u] %s\n",
@@ -1193,6 +1201,11 @@ using FnGetIncEntities   = int (*)(void* incPtr, void** outEnts, int maxEnts);
 static uintptr_t              g_gameBase            = 0;
 static bool                   g_buildVerified       = false;
 static FnResolveEntity        g_fnResolve           = nullptr;
+
+static void SafeReleaseEntityFallback(uint64_t refLo, uint64_t refHi) {
+    if (!g_buildVerified || g_gameBase <= 0x10000ULL) return;
+    safe_entity_release::ReleaseIfStillMission(g_gameBase, refLo, refHi);
+}
 static FnBuildEntityRef       g_fnBuildRef          = nullptr;
 static FnSlotPtr              g_fnGetLawComp        = nullptr;
 static FnIsPedACopEng         g_fnIsPedACop         = nullptr;
@@ -2788,6 +2801,7 @@ namespace ems911 {
         }
 
         if (crewCount == 0 || !spawnedCrew[0].Valid()) {
+            NativeSetEntityLoadCollisionFlag(truckRef, false);
             NativeSetEntityAsNoLongerNeeded(truckRef);
             Log("callVCPD [911:fire]: failed to spawn fire crew");
             g_fire.noEmergUntilMs = now + 2500ULL;
@@ -2801,7 +2815,10 @@ namespace ems911 {
                     NativeSetEntityAsNoLongerNeeded(spawnedCrew[i]);
                 }
             }
-            if (DoesEntityExist(truckRef)) NativeSetEntityAsNoLongerNeeded(truckRef);
+            if (DoesEntityExist(truckRef)) {
+                NativeSetEntityLoadCollisionFlag(truckRef, false);
+                NativeSetEntityAsNoLongerNeeded(truckRef);
+            }
             return;
         }
 
@@ -4752,6 +4769,46 @@ static void OnUnloadCallback() {
 // ============================================================================
 // Main Script Fiber
 // ============================================================================
+static void ReloadRuntimeConfig() {
+    g_cfg.blue_circle_scanner_audio = GetIniInt("blue_circle_scanner_audio", g_cfg.blue_circle_scanner_audio);
+    g_cfg.scanner_radio_mode        = GetIniInt("scanner_radio_mode", g_cfg.scanner_radio_mode);
+    if (g_cfg.scanner_radio_mode > 0) g_cfg.scanner_radio_mode = 1;
+    else if (g_cfg.scanner_radio_mode < 0) g_cfg.scanner_radio_mode = -1;
+    g_cfg.emergency_scan_radius     = GetIniFloat("emergency_scan_radius", g_cfg.emergency_scan_radius);
+    if (g_cfg.emergency_scan_radius < 20.0f)  g_cfg.emergency_scan_radius = 20.0f;
+    if (g_cfg.emergency_scan_radius > 250.0f) g_cfg.emergency_scan_radius = 250.0f;
+    g_cfg.police_stay_seconds       = GetIniInt("police_stay_seconds", g_cfg.police_stay_seconds);
+    if (g_cfg.police_stay_seconds < 5)   g_cfg.police_stay_seconds = 5;
+    if (g_cfg.police_stay_seconds > 180) g_cfg.police_stay_seconds = 180;
+    g_cfg.police_dispatch_level     = GetIniInt("police_dispatch_level", g_cfg.police_dispatch_level);
+    if (g_cfg.police_dispatch_level < 1) g_cfg.police_dispatch_level = 1;
+    if (g_cfg.police_dispatch_level > 5) g_cfg.police_dispatch_level = 5;
+    const int newDebug              = GetIniInt("debug", g_cfg.debug);
+
+    g_scanner.SetManualOverride(g_cfg.scanner_radio_mode);
+
+    AcquireSRWLockExclusive(&g_logLock);
+    if (newDebug && !g_logFile) {
+        char tmp[MAX_PATH] = {};
+        if (GetTempPathA(MAX_PATH, tmp) > 0) {
+            char logPath[MAX_PATH] = {};
+            std::snprintf(logPath, sizeof(logPath), "%scallVCPD.log", tmp);
+            g_logFile = std::fopen(logPath, "a");
+        }
+    } else if (!newDebug && g_logFile) {
+        std::fflush(g_logFile);
+        std::fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+    g_cfg.debug = newDebug;
+    ReleaseSRWLockExclusive(&g_logLock);
+
+    Log("[SETTINGS] Hot-reloaded callVCPD.ini (scanner_audio=%d radio_mode=%d scan_r=%.0fm stay=%ds lvl=%d debug=%d)",
+        g_cfg.blue_circle_scanner_audio, g_cfg.scanner_radio_mode,
+        g_cfg.emergency_scan_radius, g_cfg.police_stay_seconds,
+        g_cfg.police_dispatch_level, g_cfg.debug);
+}
+
 static void ScriptMain() {
     LoadConfig();
     InitEnginePointers();
@@ -4761,8 +4818,12 @@ static void ScriptMain() {
     g_ready_tick = start + static_cast<ULONGLONG>(g_cfg.startup_delay_ms);
     ULONGLONG lastLangMs    = 0;
     ULONGLONG lastScannerMs = 0;
+    uint32_t  peoSettingsSeq = 0;
 
     while (!g_stopRequested.load(std::memory_order_acquire)) {
+        if (PeoSettingsCoord::PollModuleChanged(PeoSettingsCoord::MOD_CALL_VCPD, peoSettingsSeq)) {
+            ReloadRuntimeConfig();
+        }
         if (!g_cfg.enabled) {
             vh::scriptWait(500);
             continue;
@@ -4822,6 +4883,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
         }
         ShutdownAmbientScanner2D(false);
         g_scanner.Shutdown(false);
+        PeoSettingsCoord::Shutdown();
         if (g_mutex) {
             CloseHandle(g_mutex);
             g_mutex = nullptr;

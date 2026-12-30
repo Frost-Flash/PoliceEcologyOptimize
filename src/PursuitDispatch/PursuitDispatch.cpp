@@ -20,6 +20,8 @@
 #include "../common/GameLanguage.h"
 #include "../common/EntityScriptGuard.h"
 #include "../common/WantedPersistCoord.h"
+#include "../common/PeoSettingsCoord.h"
+#include "../common/SafeEntityRelease.h"
 
 struct EntityRef;
 
@@ -555,12 +557,22 @@ static inline void Native_SetEntityAsMissionEntity(const EntityRef& e, bool p1 =
     vh::nativePush64(p2 ? 1ULL : 0ULL);
     vh::nativeCall();
 }
-static inline void Native_SetEntityAsNoLongerNeeded(const EntityRef& e) {
-    if (!e.Valid() || !IsNativeAvailable(N_SET_ENTITY_AS_NO_LONGER_NEEDED)) return;
+static inline safe_entity_release::ReleaseOutcome Native_SetEntityAsNoLongerNeeded(
+    const EntityRef& e, uintptr_t gameBaseForFallback = 0) {
+    safe_entity_release::ReleaseOutcome out{};
+    if (!e.Valid() || !IsNativeAvailable(N_SET_ENTITY_AS_NO_LONGER_NEEDED)) return out;
     EntityRef copy = e;
     vh::nativeInit(N_SET_ENTITY_AS_NO_LONGER_NEEDED);
     vh::nativePush64(reinterpret_cast<uint64_t>(&copy));
     vh::nativeCall();
+    if ((copy.lo | copy.hi) == 0ULL) {
+        out.released = true;
+        return out;
+    }
+    if (gameBaseForFallback > 0x10000ULL) {
+        return safe_entity_release::ReleaseIfStillMission(gameBaseForFallback, e.lo, e.hi);
+    }
+    return out;
 }
 static inline void Native_SetEntityLoadCollisionFlag(const EntityRef& e, bool enable) {
     if (!e.Valid() || !IsNativeAvailable(N_SET_ENTITY_LOAD_COLLISION_FLAG)) return;
@@ -716,9 +728,11 @@ struct Config {
     bool diagOrderLog = false;
     bool diagRecruitLog = false;
     bool persistWantedNpcs = true;
-    int persistMaxCount = 4;
-    float persistMaxDistance = 2500.0f; // <= 0 means unlimited
-    bool persistLoadCollision = true;
+    int persistMaxCount = 1;
+    float persistMinDistance = 180.0f;  // Only promote wanted freeroam NPCs once >= this far (0 = immediate)
+    float persistMaxDistance = 500.0f;  // <= 0 means unlimited
+    bool persistLoadCollision = false;
+    int persistMaxDurationSec = 90;     // <= 0 means unlimited
     bool armedNoFleeWanted = true;
     bool armedNoFleeFreeroam = true;
     float armedNoFleeRadius = 120.0f;
@@ -813,17 +827,24 @@ static void InitPathsAndConfig() {
     g_cfg.diagOrderLog = RdInt("diag_order_log", 0) != 0;
     g_cfg.diagRecruitLog = RdInt("diag_recruit_log", 0) != 0;
     g_cfg.persistWantedNpcs = RdInt("persist_wanted_npcs", 1) != 0;
-    g_cfg.persistMaxCount = RdInt("persist_max_count", 4);
+    g_cfg.persistMaxCount = RdInt("persist_max_count", 1);
     if (g_cfg.persistMaxCount < 1) g_cfg.persistMaxCount = 1;
     if (g_cfg.persistMaxCount > WantedPersistCoord::MAX_SLOTS) g_cfg.persistMaxCount = WantedPersistCoord::MAX_SLOTS;
-    g_cfg.persistMaxDistance = RdFloat("persist_max_distance", 2500.0f);
+    g_cfg.persistMinDistance = RdFloat("persist_min_distance", 180.0f);
+    if (g_cfg.persistMinDistance < 0.0f) g_cfg.persistMinDistance = 0.0f;
+    if (g_cfg.persistMinDistance > 500.0f) g_cfg.persistMinDistance = 500.0f;
+    g_cfg.persistMaxDistance = RdFloat("persist_max_distance", 500.0f);
     if (g_cfg.persistMaxDistance > 0.0f) {
         if (g_cfg.persistMaxDistance < 100.0f) g_cfg.persistMaxDistance = 100.0f;
         if (g_cfg.persistMaxDistance > 20000.0f) g_cfg.persistMaxDistance = 20000.0f;
     } else {
         g_cfg.persistMaxDistance = 0.0f;
     }
-    g_cfg.persistLoadCollision = RdInt("persist_load_collision", 1) != 0;
+    g_cfg.persistLoadCollision = RdInt("persist_load_collision", 0) != 0;
+    g_cfg.persistMaxDurationSec = RdInt("persist_max_duration_sec", 90);
+    if (g_cfg.persistMaxDurationSec < 0) g_cfg.persistMaxDurationSec = 0;
+    else if (g_cfg.persistMaxDurationSec > 0 && g_cfg.persistMaxDurationSec < 15) g_cfg.persistMaxDurationSec = 15;
+    if (g_cfg.persistMaxDurationSec > 1800) g_cfg.persistMaxDurationSec = 1800;
     g_cfg.armedNoFleeWanted = RdInt("armed_noflee_wanted", 1) != 0;
     g_cfg.armedNoFleeFreeroam = RdInt("armed_noflee_freeroam", 1) != 0;
     g_cfg.armedNoFleeRadius = RdFloat("armed_noflee_radius", 120.0f);
@@ -938,6 +959,19 @@ static FnSlotPtr        g_fnResolvePedByRaw = nullptr;
 static FnSlotPtr        g_fnGetPercComp = nullptr;
 static FnPercEntry      g_fnGetPercEntry = nullptr;
 static FnLocalToWorld   g_fnLocalToWorld = nullptr;
+
+static inline bool ReadEntityWorldPosFast(uintptr_t pedObj, Vec3& out) {
+    if (!g_fnLocalToWorld || pedObj <= 0x10000ULL) return false;
+    alignas(16) float local4[4] = {};
+    if (!fast_mem::SafeRead(pedObj + 0x70, local4, sizeof(local4))) return false;
+    alignas(16) float world4[4] = {};
+    g_fnLocalToWorld(local4, world4);
+    if (!std::isfinite(world4[0]) || !std::isfinite(world4[1]) || !std::isfinite(world4[2])) return false;
+    out.x = world4[0];
+    out.y = world4[1];
+    out.z = world4[2];
+    return true;
+}
 static FnCheckDispType  g_fnOrigCheckDispType = nullptr;
 static FnCanReassignOld g_fnOrigCanReassign = nullptr;
 static FnSlotPtr        g_fnOrigGetLawCompB2 = nullptr;
@@ -1095,26 +1129,82 @@ struct Track {
 };
 static Track g_tracks[MAX_TRACKS];
 
-// Whitelist suspect handles created by PursuitDispatch's own Shift+= test vehicle hotkey
+// Track suspects and vehicles created by PursuitDispatch's own Shift+= test vehicle hotkey
 static constexpr int kTestPursuitWhitelistCap = 8;
-static uint32_t g_testPursuitSusSlots[kTestPursuitWhitelistCap] = {};
-static int      g_testPursuitSusNext = 0;
+struct OwnTestPursuitEntry {
+    bool      active = false;
+    uint32_t  susRawSlot = 0;
+    EntityRef susRef{};
+    EntityRef vehRef{};
+    DWORD     spawnMs = 0;
+    bool      susReleased = false;
+    bool      vehReleased = false;
+};
+static OwnTestPursuitEntry g_ownTestPursuits[kTestPursuitWhitelistCap];
+static int                 g_ownTestPursuitNext = 0;
+static int                 g_ownTestPursuitActiveCount = 0;
 
-static void RecordOwnTestPursuitSlot(uint32_t rawSlot) {
-    if (rawSlot == 0) return;
+static OwnTestPursuitEntry* FindOwnTestPursuitBySlot(uint32_t rawSlot) {
+    if (g_ownTestPursuitActiveCount <= 0 || rawSlot == 0u) return nullptr;
     for (int i = 0; i < kTestPursuitWhitelistCap; ++i) {
-        if (g_testPursuitSusSlots[i] == rawSlot) return;
+        if (g_ownTestPursuits[i].active && g_ownTestPursuits[i].susRawSlot == rawSlot) {
+            return &g_ownTestPursuits[i];
+        }
     }
-    g_testPursuitSusSlots[g_testPursuitSusNext % kTestPursuitWhitelistCap] = rawSlot;
-    g_testPursuitSusNext = (g_testPursuitSusNext + 1) % kTestPursuitWhitelistCap;
+    return nullptr;
 }
 
 static bool IsOwnTestPursuitSlot(uint32_t rawSlot) {
-    if (rawSlot == 0) return false;
-    for (int i = 0; i < kTestPursuitWhitelistCap; ++i) {
-        if (g_testPursuitSusSlots[i] == rawSlot) return true;
+    return FindOwnTestPursuitBySlot(rawSlot) != nullptr;
+}
+
+static bool IsOwnTestPursuitVehicle(uint32_t susRawSlot, const EntityRef& vehRef) {
+    if (!vehRef.Valid()) return false;
+    OwnTestPursuitEntry* e = FindOwnTestPursuitBySlot(susRawSlot);
+    return e && !e->vehReleased && e->vehRef == vehRef;
+}
+
+static void MarkOwnTestEntityReleased(uint32_t rawSlot, const EntityRef& releasedEntity, bool isPed) {
+    if (!releasedEntity.Valid()) return;
+    OwnTestPursuitEntry* e = FindOwnTestPursuitBySlot(rawSlot);
+    if (!e) return;
+    if (isPed) {
+        if (e->susRef == releasedEntity) e->susReleased = true;
+    } else {
+        if (e->vehRef == releasedEntity) e->vehReleased = true;
     }
-    return false;
+    const bool pedDone = e->susReleased || !e->susRef.Valid();
+    const bool vehDone = e->vehReleased || !e->vehRef.Valid();
+    if (pedDone && vehDone) {
+        *e = OwnTestPursuitEntry{};
+        if (g_ownTestPursuitActiveCount > 0) --g_ownTestPursuitActiveCount;
+    }
+}
+
+static void ReleaseOwnTestEntry(OwnTestPursuitEntry& e, const char* reason);
+
+static void RecordOwnTestPursuit(uint32_t rawSlot, const EntityRef& susRef, const EntityRef& vehRef, DWORD nowMs) {
+    if (rawSlot == 0u && !susRef.Valid() && !vehRef.Valid()) return;
+    if (rawSlot != 0u) {
+        if (OwnTestPursuitEntry* existing = FindOwnTestPursuitBySlot(rawSlot)) {
+            if (existing->susRef == susRef && existing->vehRef == vehRef) return;
+            ReleaseOwnTestEntry(*existing, "slot_reused");
+        }
+    }
+    OwnTestPursuitEntry& dst = g_ownTestPursuits[g_ownTestPursuitNext % kTestPursuitWhitelistCap];
+    if (dst.active) {
+        ReleaseOwnTestEntry(dst, "ring_evict");
+    }
+    dst = OwnTestPursuitEntry{};
+    dst.active = true;
+    dst.susRawSlot = rawSlot;
+    dst.susRef = susRef;
+    dst.vehRef = vehRef;
+    dst.spawnMs = nowMs;
+    dst.susReleased = !susRef.Valid();
+    dst.vehReleased = !vehRef.Valid();
+    ++g_ownTestPursuitActiveCount;
+    g_ownTestPursuitNext = (g_ownTestPursuitNext + 1) % kTestPursuitWhitelistCap;
 }
 
 // ============================================================================
@@ -1131,8 +1221,10 @@ struct PersistedSuspect {
     uint32_t  origPopType = 0;
     bool      pedPromoted = false;
     bool      vehPromoted = false;
-    bool      colFlagsApplied = false;
+    bool      pedColApplied = false;
+    bool      vehColApplied = false;
     float     lastDistPlr = 0.0f;
+    DWORD     startMs = 0;
     DWORD     lastSeenMs = 0;
 };
 static PersistedSuspect g_persisted[MAX_PERSIST_SLOTS];
@@ -1160,45 +1252,146 @@ static int CountActivePersisted() {
     }
     return n;
 }
+static void SetEntityCollisionPersistence(const EntityRef& e, bool enable) {
+    if (!e.Valid() || !DoesEntityExist(e)) return;
+    if (enable) {
+        Native_SetEntityLoadCollisionFlag(e, true);
+        Native_SetEntityShouldFreezeWaitingOnCollision(e, true);
+    } else {
+        Native_SetEntityShouldFreezeWaitingOnCollision(e, false);
+        Native_SetEntityLoadCollisionFlag(e, false);
+    }
+}
 static void ApplyEntityPersistence(const EntityRef& e, bool promote, bool applyCol) {
     if (!e.Valid() || !DoesEntityExist(e)) return;
     if (promote) Native_SetEntityAsMissionEntity(e, true, true);
     if (applyCol) {
-        Native_SetEntityLoadCollisionFlag(e, true);
-        Native_SetEntityShouldFreezeWaitingOnCollision(e, true);
+        SetEntityCollisionPersistence(e, true);
     }
 }
-static void ReleaseEntityPersistence(const EntityRef& e, bool wasPromoted, bool hadCol, bool callNoLongerNeeded) {
-    if (!e.Valid() || !DoesEntityExist(e)) return;
+static safe_entity_release::ReleaseOutcome ReleaseEntityPersistence(
+    const EntityRef& e, bool wasPromoted, bool hadCol, bool callNoLongerNeeded) {
+    safe_entity_release::ReleaseOutcome out{};
+    if (!e.Valid() || !DoesEntityExist(e)) {
+        out.released = true;
+        return out;
+    }
     if (hadCol) {
-        Native_SetEntityShouldFreezeWaitingOnCollision(e, false);
-        Native_SetEntityLoadCollisionFlag(e, false);
+        SetEntityCollisionPersistence(e, false);
     }
     if (wasPromoted && callNoLongerNeeded) {
-        Native_SetEntityAsNoLongerNeeded(e);
+        return Native_SetEntityAsNoLongerNeeded(e, g_gameBase);
+    }
+    out.released = true;
+    return out;
+}
+static void ReleaseOwnTestEntry(OwnTestPursuitEntry& e, const char* reason) {
+    if (!e.active) return;
+    safe_entity_release::ReleaseOutcome vehOut{};
+    safe_entity_release::ReleaseOutcome pedOut{};
+    if (!e.vehReleased && e.vehRef.Valid()) {
+        vehOut = ReleaseEntityPersistence(e.vehRef, true, false, true);
+        e.vehReleased = true;
+    }
+    if (!e.susReleased && e.susRef.Valid()) {
+        pedOut = ReleaseEntityPersistence(e.susRef, true, false, true);
+        e.susReleased = true;
+    }
+    LogMsg("[TEST-PURSUIT] RELEASE slotraw=0x%X ped=0x%llX veh=0x%llX reason=%s pedRel=%d(fb=%d,pop=%u->%u) vehRel=%d(fb=%d,pop=%u->%u)",
+           e.susRawSlot,
+           static_cast<unsigned long long>(e.susRef.hi),
+           static_cast<unsigned long long>(e.vehRef.hi),
+           reason ? reason : "?",
+           pedOut.released ? 1 : 0, pedOut.usedFallback ? 1 : 0, pedOut.popBefore, pedOut.popAfter,
+           vehOut.released ? 1 : 0, vehOut.usedFallback ? 1 : 0, vehOut.popBefore, vehOut.popAfter);
+    e = OwnTestPursuitEntry{};
+    if (g_ownTestPursuitActiveCount > 0) --g_ownTestPursuitActiveCount;
+}
+static void ReleaseAllOwnTestPursuits(const char* reason) {
+    if (g_ownTestPursuitActiveCount <= 0) return;
+    for (int i = 0; i < kTestPursuitWhitelistCap; ++i) {
+        if (g_ownTestPursuits[i].active) {
+            ReleaseOwnTestEntry(g_ownTestPursuits[i], reason);
+        }
     }
 }
 static void ReleasePersistedSlot(PersistedSuspect& s, const char* reason, bool releasePed = true) {
     if (!s.active) return;
-    LogMsg("[PERSIST] END slotraw=0x%X ped=0x%llX veh=0x%llX dist=%.1fm origPop=%u releasePed=%d reason=%s",
+    safe_entity_release::ReleaseOutcome vehOut{};
+    safe_entity_release::ReleaseOutcome pedOut{};
+    if (s.veh.Valid()) {
+        vehOut = ReleaseEntityPersistence(s.veh, s.vehPromoted, s.vehColApplied, true);
+        MarkOwnTestEntityReleased(s.rawSlot, s.veh, false);
+    }
+    pedOut = ReleaseEntityPersistence(s.ped, s.pedPromoted, s.pedColApplied, releasePed);
+    if (releasePed) {
+        MarkOwnTestEntityReleased(s.rawSlot, s.ped, true);
+    }
+    LogMsg("[PERSIST] END slotraw=0x%X ped=0x%llX veh=0x%llX dist=%.1fm origPop=%u releasePed=%d reason=%s pedRel=%d(fb=%d,pop=%u->%u) vehRel=%d(fb=%d,pop=%u->%u)",
            s.rawSlot,
-           static_cast<unsigned long long>(s.ped.lo),
-           static_cast<unsigned long long>(s.veh.lo),
+           static_cast<unsigned long long>(s.ped.hi),
+           static_cast<unsigned long long>(s.veh.hi),
            s.lastDistPlr,
            s.origPopType,
            releasePed ? 1 : 0,
-           reason);
-    if (s.veh.Valid()) {
-        ReleaseEntityPersistence(s.veh, s.vehPromoted, s.colFlagsApplied, true);
-    }
-    ReleaseEntityPersistence(s.ped, s.pedPromoted, s.colFlagsApplied, releasePed);
+           reason,
+           pedOut.released ? 1 : 0, pedOut.usedFallback ? 1 : 0, pedOut.popBefore, pedOut.popAfter,
+           s.veh.Valid() ? (vehOut.released ? 1 : 0) : -1,
+           s.veh.Valid() ? (vehOut.usedFallback ? 1 : 0) : 0,
+           vehOut.popBefore, vehOut.popAfter);
     s = PersistedSuspect{};
 }
 static void ReleaseAllPersisted(const char* reason) {
     for (int i = 0; i < MAX_PERSIST_SLOTS; ++i) {
         if (g_persisted[i].active) ReleasePersistedSlot(g_persisted[i], reason, true);
     }
+    ReleaseAllOwnTestPursuits(reason);
     WantedPersistCoord::Clear();
+}
+static void SweepOwnTestPursuits(DWORD nowMs, const Vec3& playerPos) {
+    if (g_ownTestPursuitActiveCount <= 0) return;
+    for (int i = 0; i < kTestPursuitWhitelistCap; ++i) {
+        OwnTestPursuitEntry& e = g_ownTestPursuits[i];
+        if (!e.active) continue;
+        if (PersistedSuspect* ps = FindPersistedBySlot(e.susRawSlot)) {
+            if (e.vehRef.Valid() && !e.vehReleased &&
+                ps->veh != e.vehRef && (nowMs - e.spawnMs) >= 15000u) {
+                auto vehOut = ReleaseEntityPersistence(e.vehRef, true, false, true);
+                e.vehReleased = true;
+                LogMsg("[TEST-PURSUIT] VEH_RELEASE_ABANDONED slotraw=0x%X veh=0x%llX rel=%d(fb=%d,pop=%u->%u)",
+                       e.susRawSlot,
+                       static_cast<unsigned long long>(e.vehRef.hi),
+                       vehOut.released ? 1 : 0, vehOut.usedFallback ? 1 : 0, vehOut.popBefore, vehOut.popAfter);
+            }
+            continue;
+        }
+        if ((nowMs - e.spawnMs) < 3000u) continue;
+        const bool exists = e.susRef.Valid() && DoesEntityExist(e.susRef);
+        if (!exists) {
+            ReleaseOwnTestEntry(e, "entity_gone");
+            continue;
+        }
+        if (g_cfg.persistMaxDurationSec > 0 &&
+            (nowMs - e.spawnMs) >= static_cast<DWORD>(g_cfg.persistMaxDurationSec) * 1000u) {
+            ReleaseOwnTestEntry(e, "max_duration");
+            continue;
+        }
+        if (IsPedDeadOrDying(e.susRef) ||
+            (g_fnHasC4A && e.susRawSlot != 0u && !g_fnHasC4A(e.susRawSlot))) {
+            ReleaseOwnTestEntry(e, "unwanted_or_dead");
+            continue;
+        }
+        if (g_cfg.persistMaxDistance > 0.0f) {
+            const Vec3 susPos = Native_GetEntityCoords(e.susRef);
+            const float dx = susPos.x - playerPos.x;
+            const float dy = susPos.y - playerPos.y;
+            const float dz = susPos.z - playerPos.z;
+            if ((dx * dx + dy * dy + dz * dz) > (g_cfg.persistMaxDistance * g_cfg.persistMaxDistance)) {
+                ReleaseOwnTestEntry(e, "max_distance");
+                continue;
+            }
+        }
+    }
 }
 static void PublishPersistedSlots(uint64_t now64) {
     uint32_t handles[MAX_PERSIST_SLOTS] = {};
@@ -1218,13 +1411,16 @@ static void MaintainPersistedSuspect(uint32_t rawSlot, uintptr_t pedObj, const E
         ReleasePersistedSlot(*ps, "slot_reused", true);
         ps = nullptr;
     }
+    const bool isOwnTest = IsOwnTestPursuitSlot(rawSlot);
     if (g_cfg.persistMaxDistance > 0.0f && distPlr > g_cfg.persistMaxDistance) {
         if (ps) ReleasePersistedSlot(*ps, "max_distance", true);
         return;
     }
     if (!ps) {
+        if (!isOwnTest && distPlr < g_cfg.persistMinDistance) {
+            return;
+        }
         const uint32_t pop = entity_script_guard::GetPopType(pedObj);
-        const bool isOwnTest = IsOwnTestPursuitSlot(rawSlot);
         // CRITICAL: Never promote POPTYPE_PERMANENT (6) or external POPTYPE_MISSION (7).
         if (!isOwnTest && (pop < 1u || pop > 5u)) {
             return;
@@ -1250,37 +1446,70 @@ static void MaintainPersistedSuspect(uint32_t rawSlot, uintptr_t pedObj, const E
         ps->ped = ref;
         ps->origPopType = pop;
         ps->pedPromoted = true;
-        ps->colFlagsApplied = g_cfg.persistLoadCollision;
         ps->lastDistPlr = distPlr;
+        ps->startMs = nowMs;
         ps->lastSeenMs = nowMs;
-        ApplyEntityPersistence(ref, true, g_cfg.persistLoadCollision);
-        if (curVeh.Valid() && !Native_IsEntityAMissionEntity(curVeh)) {
+        const bool isOwnTestVeh = isOwnTest && IsOwnTestPursuitVehicle(rawSlot, curVeh);
+        const bool attachVeh = curVeh.Valid() && (isOwnTestVeh || !Native_IsEntityAMissionEntity(curVeh));
+        if (attachVeh) {
+            // Never hold two collision bubbles for one occupied vehicle.
+            ps->pedColApplied = false;
+            ps->vehColApplied = g_cfg.persistLoadCollision;
+            ApplyEntityPersistence(ref, !isOwnTest, false);
             ps->veh = curVeh;
             ps->vehPromoted = true;
-            ApplyEntityPersistence(curVeh, true, g_cfg.persistLoadCollision);
+            ApplyEntityPersistence(curVeh, !isOwnTestVeh, ps->vehColApplied);
+        } else {
+            ps->pedColApplied = g_cfg.persistLoadCollision;
+            ps->vehColApplied = false;
+            ApplyEntityPersistence(ref, !isOwnTest, ps->pedColApplied);
         }
-        LogMsg("[PERSIST] START slotraw=0x%X ped=0x%llX veh=0x%llX origPop=%u ownTest=%d dist=%.1fm col=%d",
+        LogMsg("[PERSIST] START slotraw=0x%X ped=0x%llX veh=0x%llX origPop=%u ownTest=%d dist=%.1fm col=%d/%d",
                rawSlot,
-               static_cast<unsigned long long>(ref.lo),
-               static_cast<unsigned long long>(ps->veh.lo),
-               pop, isOwnTest ? 1 : 0, distPlr, ps->colFlagsApplied ? 1 : 0);
+               static_cast<unsigned long long>(ref.hi),
+               static_cast<unsigned long long>(ps->veh.hi),
+               pop, isOwnTest ? 1 : 0, distPlr,
+               ps->pedColApplied ? 1 : 0, ps->vehColApplied ? 1 : 0);
         return;
     }
 
+    if (g_cfg.persistMaxDurationSec > 0 &&
+        (nowMs - ps->startMs) >= static_cast<DWORD>(g_cfg.persistMaxDurationSec) * 1000u) {
+        ReleasePersistedSlot(*ps, "max_duration", true);
+        return;
+    }
+
+    if (!isOwnTest && !curVeh.Valid() && g_cfg.persistMinDistance >= 40.0f &&
+        distPlr < (g_cfg.persistMinDistance - 30.0f)) {
+        ReleasePersistedSlot(*ps, "returned_near_player", true);
+        return;
+    }
     ps->lastDistPlr = distPlr;
     ps->lastSeenMs = nowMs;
     if (ps->veh != curVeh) {
         if (ps->veh.Valid()) {
-            ReleaseEntityPersistence(ps->veh, ps->vehPromoted, ps->colFlagsApplied, true);
+            ReleaseEntityPersistence(ps->veh, ps->vehPromoted, ps->vehColApplied, true);
+            MarkOwnTestEntityReleased(rawSlot, ps->veh, false);
             ps->veh = EntityRef{};
             ps->vehPromoted = false;
+            ps->vehColApplied = false;
         }
-        if (curVeh.Valid() && !Native_IsEntityAMissionEntity(curVeh)) {
+        const bool isOwnTestVeh = isOwnTest && IsOwnTestPursuitVehicle(rawSlot, curVeh);
+        if (curVeh.Valid() && (isOwnTestVeh || !Native_IsEntityAMissionEntity(curVeh))) {
             ps->veh = curVeh;
             ps->vehPromoted = true;
-            ApplyEntityPersistence(curVeh, true, g_cfg.persistLoadCollision);
-            LogMsg("[PERSIST] VEH_ATTACH slotraw=0x%X veh=0x%llX dist=%.1fm",
-                   rawSlot, static_cast<unsigned long long>(curVeh.lo), distPlr);
+            ps->vehColApplied = g_cfg.persistLoadCollision;
+            ApplyEntityPersistence(curVeh, !isOwnTestVeh, ps->vehColApplied);
+            if (ps->pedColApplied) {
+                SetEntityCollisionPersistence(ps->ped, false);
+                ps->pedColApplied = false;
+            }
+            LogMsg("[PERSIST] VEH_ATTACH slotraw=0x%X veh=0x%llX dist=%.1fm col=%d/%d",
+                   rawSlot, static_cast<unsigned long long>(curVeh.hi), distPlr,
+                   ps->pedColApplied ? 1 : 0, ps->vehColApplied ? 1 : 0);
+        } else if (g_cfg.persistLoadCollision && !ps->pedColApplied) {
+            SetEntityCollisionPersistence(ps->ped, true);
+            ps->pedColApplied = true;
         }
     }
 }
@@ -2169,7 +2398,10 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
             g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
             if (!ref.Valid() || !DoesEntityExist(ref)) continue;
             if ((!preCop && !IsPedACopFast(rawSlot, ref)) || IsPedDeadOrDying(ref)) continue;
-            Vec3 cpos = Native_GetEntityCoords(ref);
+            Vec3 cpos{};
+            if (!ReadEntityWorldPosFast(pedObj, cpos)) {
+                cpos = Native_GetEntityCoords(ref);
+            }
             if (!std::isfinite(cpos.x) || !std::isfinite(cpos.y) || !std::isfinite(cpos.z)) continue;
             cops[copCount].rawSlot = rawSlot;
             cops[copCount].ref = ref;
@@ -2204,20 +2436,33 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
         // Fast ECS C4A pre-filter: untracked peds without a wanted component cannot be wanted.
         if (!tr && g_fnHasC4A && !g_fnHasC4A(rawSlot)) {
             if (!g_cfg.armedNoFleeFreeroam || !playerPed.Valid() || !g_fnBuildRef) continue;
-            if (entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds) ||
-                entity_script_guard::IsScriptLockedPed(g_gameBase, rawSlot)) {
+            if (entity_script_guard::IsBlockedScriptPed(pedObj, g_cfg.filterPop7Peds)) {
                 ClearArmedSlot(rawSlot);
                 continue;
+            }
+            Vec3 sPos{};
+            const bool gotFastPos = ReadEntityWorldPosFast(pedObj, sPos);
+            if (gotFastPos) {
+                const float dx = sPos.x - playerPos.x;
+                const float dy = sPos.y - playerPos.y;
+                const float dz = sPos.z - playerPos.z;
+                if ((dx * dx + dy * dy + dz * dz) > armedRadiusSq) continue;
             }
             EntityRef ref{};
             g_fnBuildRef(reinterpret_cast<void*>(pedObj), &ref, 2);
             if (!ref.Valid() || ref == playerPed || !DoesEntityExist(ref)) continue;
-            const Vec3 sPos = Native_GetEntityCoords(ref);
-            const float dx = sPos.x - playerPos.x;
-            const float dy = sPos.y - playerPos.y;
-            const float dz = sPos.z - playerPos.z;
-            if ((dx * dx + dy * dy + dz * dz) > armedRadiusSq) continue;
+            if (!gotFastPos) {
+                sPos = Native_GetEntityCoords(ref);
+                const float dx = sPos.x - playerPos.x;
+                const float dy = sPos.y - playerPos.y;
+                const float dz = sPos.z - playerPos.z;
+                if ((dx * dx + dy * dy + dz * dz) > armedRadiusSq) continue;
+            }
             if (!FindArmedSlot(rawSlot) && !Native_IsPedArmed(ref, 7)) continue;
+            if (entity_script_guard::IsScriptLockedPed(g_gameBase, rawSlot)) {
+                ClearArmedSlot(rawSlot);
+                continue;
+            }
             if (IsPedAPlayer(ref)) continue;
             if ((secondaryPed.Valid() && ref == secondaryPed) ||
                 (playerPed.Valid() && CallBoolEE(N_ARE_BOTH_PEDS_IN_SAME_BUDDY_GROUP, playerPed, ref)) ||
@@ -2269,7 +2514,15 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
             continue;
         }
         if (IsPedDeadOrDying(ref)) {
-            if (tr) CleanupTrack(*tr, nowMs, "suspect_dead", true);
+            if (tr) {
+                CleanupTrack(*tr, nowMs, "suspect_dead", true);
+            } else if (g_fnClearWanted && pedObj != 0 &&
+                       !(g_fnIsLocalPlayer && g_fnIsLocalPlayer(rawSlot)) &&
+                       !IsPedACopFast(rawSlot, ref) &&
+                       (GetPedWantedLevel(ref) > 0 || IsLawIncidentActive(ref))) {
+                g_fnClearWanted(reinterpret_cast<void*>(pedObj));
+                LogMsg("[CLEAR] slotraw=0x%X cleared wanted/incident on dead suspect (no track)", rawSlot);
+            }
             if (PersistedSuspect* ps = FindPersistedBySlot(rawSlot)) ReleasePersistedSlot(*ps, "suspect_dead", true);
             ClearArmedSlot(rawSlot);
             continue;
@@ -2473,6 +2726,7 @@ static void TickPursuit(DWORD nowMs, uint64_t now64) {
             ReleasePersistedSlot(ps, !DoesEntityExist(ps.ped) ? "entity_gone" : "unseen_timeout", true);
         }
     }
+    SweepOwnTestPursuits(nowMs, playerPos);
     for (int i = 0; i < MAX_ARMED_NOFLEE_SLOTS; ++i) {
         if (g_armedNoFlee[i].active && (nowMs - g_armedNoFlee[i].lastSeenMs) > 4000u) {
             g_armedNoFlee[i] = ArmedNoFleeSlot{};
@@ -2681,9 +2935,10 @@ static void SpawnPursuitTestVehicle(DWORD nowMs) {
     EntityRef susRef{};
     int pRet = vh::spawnPed(pedModel, pedPos4, spawnHeading, &susRef);
     if (!pRet || !susRef.Valid() || !DoesEntityExist(susRef)) {
+        Native_SetEntityAsNoLongerNeeded(vehRef, g_gameBase);
         RefreshGameLanguage(GetTickCount64(), !g_lang.initialized);
         LogMsg("[TEST-PURSUIT] Failed to spawn suspect ped (pRet=%d pedModel=0x%llX veh=0x%llX)",
-               pRet, static_cast<unsigned long long>(pedModel), static_cast<unsigned long long>(vehRef.lo));
+               pRet, static_cast<unsigned long long>(pedModel), static_cast<unsigned long long>(vehRef.hi));
         ShowTestNotice(g_lang.IsChinese() ? "追逐测试：嫌疑人生成失败" : "Pursuit Test: suspect spawn failed");
         return;
     }
@@ -2707,8 +2962,8 @@ static void SpawnPursuitTestVehicle(DWORD nowMs) {
     uint32_t rawSlot = 0;
     if (susObj > 0x10000ULL) {
         SafeReadT(susObj + 0x9C, rawSlot);
-        RecordOwnTestPursuitSlot(rawSlot);
     }
+    RecordOwnTestPursuit(rawSlot, susRef, vehRef, nowMs);
 
     // Wait for freshly spawned ped outfit/appearance to become capturable so CapturePedDesc
     // populates all ped traits alongside vehicle traits.
@@ -3279,8 +3534,146 @@ static void DumpRecruitDiag() {
     }
 }
 
+static void ReleaseAllPersisted(const char* reason);
+
+static void ReloadRuntimeConfig() {
+    auto clampStep = [](int& s) {
+        if (s < 0) s = 0;
+        else if (s > 0 && s < 5) s = 5;
+        if (s > 3600) s = 3600;
+    };
+
+    const bool oldPop7    = g_cfg.filterPop7Peds;
+    const bool oldPersist = g_cfg.persistWantedNpcs;
+    const bool oldLoadCol = g_cfg.persistLoadCollision;
+
+    g_cfg.missionGuardEnabled       = RdInt("mission_guard_enabled", g_cfg.missionGuardEnabled ? 1 : 0) != 0;
+    g_cfg.missionGuardResumeDelayMs = RdInt("mission_guard_resume_delay_ms", g_cfg.missionGuardResumeDelayMs);
+    g_cfg.requireFleeing            = RdInt("require_fleeing", g_cfg.requireFleeing ? 1 : 0) != 0;
+    g_cfg.star1To2Sec               = RdInt("star_1_to_2_sec", g_cfg.star1To2Sec);
+    g_cfg.star2To3Sec               = RdInt("star_2_to_3_sec", g_cfg.star2To3Sec);
+    g_cfg.star3To4Sec               = RdInt("star_3_to_4_sec", g_cfg.star3To4Sec);
+    g_cfg.star4To5Sec               = RdInt("star_4_to_5_sec", g_cfg.star4To5Sec);
+    clampStep(g_cfg.star1To2Sec);
+    clampStep(g_cfg.star2To3Sec);
+    clampStep(g_cfg.star3To4Sec);
+    clampStep(g_cfg.star4To5Sec);
+
+    g_cfg.filterPop7Peds            = RdInt("filter_pop7_peds", g_cfg.filterPop7Peds ? 1 : 0) != 0;
+    g_cfg.patrolQuotaBoostEnabled   = RdInt("patrol_quota_boost_enabled", g_cfg.patrolQuotaBoostEnabled ? 1 : 0) != 0;
+    g_cfg.patrolQuotaStars[0]       = RdInt("patrol_quota_1star", g_cfg.patrolQuotaStars[0]);
+    g_cfg.patrolQuotaStars[1]       = RdInt("patrol_quota_2star", g_cfg.patrolQuotaStars[1]);
+    g_cfg.patrolQuotaStars[2]       = RdInt("patrol_quota_3star", g_cfg.patrolQuotaStars[2]);
+    g_cfg.patrolQuotaStars[3]       = RdInt("patrol_quota_4star", g_cfg.patrolQuotaStars[3]);
+    g_cfg.patrolQuotaStars[4]       = RdInt("patrol_quota_5star", g_cfg.patrolQuotaStars[4]);
+    for (int i = 0; i < 5; ++i) {
+        if (g_cfg.patrolQuotaStars[i] < 0)  g_cfg.patrolQuotaStars[i] = 0;
+        if (g_cfg.patrolQuotaStars[i] > 12) g_cfg.patrolQuotaStars[i] = 12;
+    }
+
+    g_cfg.escapeTaskEnabled         = RdInt("escape_task_enabled", g_cfg.escapeTaskEnabled ? 1 : 0) != 0;
+    g_cfg.escapeSpeed               = RdFloat("escape_speed", g_cfg.escapeSpeed);
+    if (g_cfg.escapeSpeed < 0.0f) g_cfg.escapeSpeed = 0.0f;
+
+    g_cfg.persistWantedNpcs         = RdInt("persist_wanted_npcs", g_cfg.persistWantedNpcs ? 1 : 0) != 0;
+    g_cfg.persistMaxCount           = RdInt("persist_max_count", g_cfg.persistMaxCount);
+    if (g_cfg.persistMaxCount < 1) g_cfg.persistMaxCount = 1;
+    if (g_cfg.persistMaxCount > WantedPersistCoord::MAX_SLOTS) g_cfg.persistMaxCount = WantedPersistCoord::MAX_SLOTS;
+    g_cfg.persistMinDistance        = RdFloat("persist_min_distance", g_cfg.persistMinDistance);
+    if (g_cfg.persistMinDistance < 0.0f)   g_cfg.persistMinDistance = 0.0f;
+    if (g_cfg.persistMinDistance > 500.0f) g_cfg.persistMinDistance = 500.0f;
+    g_cfg.persistMaxDistance        = RdFloat("persist_max_distance", g_cfg.persistMaxDistance);
+    if (g_cfg.persistMaxDistance > 0.0f) {
+        if (g_cfg.persistMaxDistance < 100.0f)   g_cfg.persistMaxDistance = 100.0f;
+        if (g_cfg.persistMaxDistance > 20000.0f) g_cfg.persistMaxDistance = 20000.0f;
+    } else {
+        g_cfg.persistMaxDistance = 0.0f;
+    }
+    g_cfg.persistLoadCollision      = RdInt("persist_load_collision", g_cfg.persistLoadCollision ? 1 : 0) != 0;
+    g_cfg.persistMaxDurationSec     = RdInt("persist_max_duration_sec", g_cfg.persistMaxDurationSec);
+    if (g_cfg.persistMaxDurationSec < 0) g_cfg.persistMaxDurationSec = 0;
+    else if (g_cfg.persistMaxDurationSec > 0 && g_cfg.persistMaxDurationSec < 15) g_cfg.persistMaxDurationSec = 15;
+    if (g_cfg.persistMaxDurationSec > 1800) g_cfg.persistMaxDurationSec = 1800;
+
+    g_cfg.armedNoFleeWanted         = RdInt("armed_noflee_wanted", g_cfg.armedNoFleeWanted ? 1 : 0) != 0;
+    g_cfg.armedNoFleeFreeroam       = RdInt("armed_noflee_freeroam", g_cfg.armedNoFleeFreeroam ? 1 : 0) != 0;
+    g_cfg.armedNoFleeBreakFlee      = RdInt("armed_noflee_break_flee", g_cfg.armedNoFleeBreakFlee ? 1 : 0) != 0;
+    g_cfg.testSpawnKeyEnabled       = RdInt("test_spawn_key_enabled", g_cfg.testSpawnKeyEnabled ? 1 : 0) != 0;
+    g_cfg.testSpawnStars            = RdInt("test_spawn_stars", g_cfg.testSpawnStars);
+    if (g_cfg.testSpawnStars < 1) g_cfg.testSpawnStars = 1;
+    if (g_cfg.testSpawnStars > 5) g_cfg.testSpawnStars = 5;
+    const bool newDebugLog          = RdInt("debug_log", g_cfg.debugLog ? 1 : 0) != 0;
+
+    if (g_cfg.missionGuardResumeDelayMs < 0)     g_cfg.missionGuardResumeDelayMs = 0;
+    if (g_cfg.missionGuardResumeDelayMs > 10000) g_cfg.missionGuardResumeDelayMs = 10000;
+    g_missionGuard.enabled = g_cfg.missionGuardEnabled;
+    g_missionGuard.resumeDelayMs = static_cast<DWORD>(g_cfg.missionGuardResumeDelayMs);
+
+    if (oldPop7 != g_cfg.filterPop7Peds && !g_missionSuspended.load(std::memory_order_acquire)) {
+        if (g_cfg.filterPop7Peds) {
+            RestoreSingleCallRedirect("Pop7PatrolRecruit", RVA_CALL_POP7_PATROL_RECRUIT,
+                                      g_pop7PatrolGatePatched, g_origPop7PatrolGateBytes);
+        } else {
+            uintptr_t stubIdle = 0, stubReassign = 0, stubPop7 = 0;
+            if (EnsureRecruitHookStubs(stubIdle, stubReassign, stubPop7)) {
+                InstallSingleCallRedirect("Pop7PatrolRecruit",
+                                          RVA_CTX_POP7_PATROL_RECRUIT, RVA_CALL_POP7_PATROL_RECRUIT,
+                                          EXPECTED_GATE7_POP7_PATROL_RECRUIT, sizeof(EXPECTED_GATE7_POP7_PATROL_RECRUIT),
+                                          stubPop7, g_pop7PatrolGatePatched, g_origPop7PatrolGateBytes);
+            }
+        }
+    }
+
+    if (oldPersist && !g_cfg.persistWantedNpcs) {
+        ReleaseAllPersisted("settings_disabled");
+    } else {
+        if (oldLoadCol && !g_cfg.persistLoadCollision) {
+            for (int i = 0; i < MAX_PERSIST_SLOTS; ++i) {
+                PersistedSuspect& ps = g_persisted[i];
+                if (!ps.active) continue;
+                if (ps.vehColApplied && ps.veh.Valid()) {
+                    SetEntityCollisionPersistence(ps.veh, false);
+                    ps.vehColApplied = false;
+                }
+                if (ps.pedColApplied && ps.ped.Valid()) {
+                    SetEntityCollisionPersistence(ps.ped, false);
+                    ps.pedColApplied = false;
+                }
+            }
+        }
+        while (CountActivePersisted() > g_cfg.persistMaxCount) {
+            PersistedSuspect* worst = nullptr;
+            for (int i = 0; i < MAX_PERSIST_SLOTS; ++i) {
+                if (!g_persisted[i].active) continue;
+                if (!worst || g_persisted[i].lastDistPlr > worst->lastDistPlr) worst = &g_persisted[i];
+            }
+            if (!worst) break;
+            ReleasePersistedSlot(*worst, "settings_max_count", true);
+        }
+    }
+
+    if (newDebugLog && !g_logFile) {
+        char tmp[MAX_PATH] = {}; GetTempPathA(MAX_PATH, tmp);
+        char logPath[MAX_PATH] = {};
+        std::snprintf(logPath, sizeof(logPath), "%sPursuitDispatch.log", tmp);
+        g_logFile = fopen(logPath, "a");
+    } else if (!newDebugLog && g_logFile) {
+        fflush(g_logFile);
+        fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+    g_cfg.debugLog = newDebugLog;
+
+    LogMsg("[SETTINGS] Hot-reloaded PursuitDispatch.ini (pop7=%d pop7Gate=%d guard=%d persist=%d max=%d dist=%.0fm col=%d maxDur=%ds debugLog=%d)",
+           g_cfg.filterPop7Peds ? 1 : 0, g_pop7PatrolGatePatched ? 1 : 0,
+           g_cfg.missionGuardEnabled ? 1 : 0, g_cfg.persistWantedNpcs ? 1 : 0,
+           g_cfg.persistMaxCount, g_cfg.persistMaxDistance,
+           g_cfg.persistLoadCollision ? 1 : 0, g_cfg.persistMaxDurationSec,
+           g_cfg.debugLog ? 1 : 0);
+}
+
 static void ScriptMain() {
-    LogMsg("=== PursuitDispatch v1.32 started (tick=%dms requireFleeing=%d speedMin=%.2f minStars=%d starSteps=%d/%d/%d/%ds nativeAutoPatch=%d(active=%d/%zu) idleCopPatch=%d(%d) staleOrdPatch=%d(%d) filterPop7=%d pop7Patch=%d patrolQuota=%d(%d/%d/%d/%d/%d) manualDispatch=%d dispatchInitial=%d dispatchTier=%d dispatchInterval=%d-%ds escapeTask=%d escapeSpeed=%.1f escapeReissue=%dms maxReq=%d attachDesc=%d testKey=%d(0x%02X shift=%d dist=%.1fm road=%d nativeReport=%d testStars=%d persist=%d(max=%d dist=%.0fm col=%d) armedNoFlee=w:%d/f:%d(r=%.0fm brk=%d) diagOrd=%d diagRecr=%d spawnVeh=%d spawnPed=%d) ===",
+    LogMsg("=== PursuitDispatch v1.32 started (tick=%dms requireFleeing=%d speedMin=%.2f minStars=%d starSteps=%d/%d/%d/%ds nativeAutoPatch=%d(active=%d/%zu) idleCopPatch=%d(%d) staleOrdPatch=%d(%d) filterPop7=%d pop7Patch=%d patrolQuota=%d(%d/%d/%d/%d/%d) manualDispatch=%d dispatchInitial=%d dispatchTier=%d dispatchInterval=%d-%ds escapeTask=%d escapeSpeed=%.1f escapeReissue=%dms maxReq=%d attachDesc=%d testKey=%d(0x%02X shift=%d dist=%.1fm road=%d nativeReport=%d testStars=%d persist=%d(max=%d dist=%.0fm col=%d maxDur=%ds) armedNoFlee=w:%d/f:%d(r=%.0fm brk=%d) diagOrd=%d diagRecr=%d spawnVeh=%d spawnPed=%d) ===",
            g_cfg.tickMs, g_cfg.requireFleeing ? 1 : 0, g_cfg.fleeSpeedMin, g_cfg.minStars,
            g_cfg.star1To2Sec, g_cfg.star2To3Sec, g_cfg.star3To4Sec, g_cfg.star4To5Sec,
            g_cfg.nativeAutoDispatchPatch ? 1 : 0, g_autoDispatchPatchedCount, kAutoDispatchGateCount,
@@ -3298,7 +3691,7 @@ static void ScriptMain() {
            g_cfg.testSpawnKeyEnabled ? 1 : 0, g_cfg.testSpawnKeyVk, g_cfg.testSpawnRequireShift ? 1 : 0,
            g_cfg.testSpawnDistance, g_cfg.testSpawnSnapRoad ? 1 : 0, g_cfg.testSpawnUseNativeReportCrime ? 1 : 0,
            g_cfg.testSpawnStars,
-           g_cfg.persistWantedNpcs ? 1 : 0, g_cfg.persistMaxCount, g_cfg.persistMaxDistance, g_cfg.persistLoadCollision ? 1 : 0,
+           g_cfg.persistWantedNpcs ? 1 : 0, g_cfg.persistMaxCount, g_cfg.persistMaxDistance, g_cfg.persistLoadCollision ? 1 : 0, g_cfg.persistMaxDurationSec,
            g_cfg.armedNoFleeWanted ? 1 : 0, g_cfg.armedNoFleeFreeroam ? 1 : 0, g_cfg.armedNoFleeRadius, g_cfg.armedNoFleeBreakFlee ? 1 : 0,
            g_cfg.diagOrderLog ? 1 : 0, g_cfg.diagRecruitLog ? 1 : 0, vh::spawnVehicle ? 1 : 0, vh::spawnPed ? 1 : 0);
     LogMsg("[MISSION-GUARD] enabled=%d resumeDelayMs=%d flag=%d", g_cfg.missionGuardEnabled ? 1 : 0,
@@ -3315,41 +3708,78 @@ static void ScriptMain() {
     DWORD lastTestSpawnMs = 0;
     while (!g_stopRequested.load(std::memory_order_acquire)) {
         DWORD now = GetTickCount();
-        bool cutscenePlaying = false;
-        if (hasCutsceneNative) {
-            vh::nativeInit(mission_guard::HASH_IS_CUTSCENE_PLAYING);
-            uint64_t* r = vh::nativeCall();
-            cutscenePlaying = r && ((r[0] & 0xFF) != 0);
-        }
-        auto mt = g_missionGuard.Update(g_gameBase, now, cutscenePlaying);
-        if (mt == mission_guard::kEntered) {
-            LogMsg("[MISSION-GUARD] SUSPEND mission=%d pedSwap=%d cutscene=%d — restoring engine patches and ending all pursuit tracks",
-                   g_missionGuard.lastMissionFlag ? 1 : 0,
-                   g_missionGuard.lastPedSwap ? 1 : 0,
-                   g_missionGuard.lastCutscene ? 1 : 0);
-            g_missionSuspended.store(true, std::memory_order_release);
-            RestoreNativeAutoDispatchPatch();
-            g_scanner.Maintain(GetTickCount64(), false);
-            lastPatchRetryMs = now;
-            for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) CleanupTrack(g_tracks[i], now, "mission_guard");
-            ReleaseAllPersisted("mission_guard");
-            ClearAllArmedSlots();
-            ClearAllVehEscapes();
-        } else if (mt == mission_guard::kExited) {
-            LogMsg("[MISSION-GUARD] RESUME flag=0 — reinstalling engine patches");
-            g_missionSuspended.store(false, std::memory_order_release);
-            InstallNativeAutoDispatchPatch();
-        } else if (!g_missionGuard.IsSuspended() && g_missionSuspended.load(std::memory_order_acquire)) {
-            // Mission/PedSwap cleared between DllMain and first ScriptMain tick.
-            g_missionSuspended.store(false, std::memory_order_release);
-            InstallNativeAutoDispatchPatch();
+        const bool doTick = (lastPursuitTickMs == 0 || (now - lastPursuitTickMs) >= static_cast<DWORD>(g_cfg.tickMs));
+        if (doTick) {
+            lastPursuitTickMs = now;
+            bool cutscenePlaying = false;
+            if (hasCutsceneNative) {
+                vh::nativeInit(mission_guard::HASH_IS_CUTSCENE_PLAYING);
+                uint64_t* r = vh::nativeCall();
+                cutscenePlaying = r && ((r[0] & 0xFF) != 0);
+            }
+            auto mt = g_missionGuard.Update(g_gameBase, now, cutscenePlaying);
+            if (mt == mission_guard::kEntered) {
+                LogMsg("[MISSION-GUARD] SUSPEND mission=%d pedSwap=%d cutscene=%d — restoring engine patches and ending all pursuit tracks",
+                       g_missionGuard.lastMissionFlag ? 1 : 0,
+                       g_missionGuard.lastPedSwap ? 1 : 0,
+                       g_missionGuard.lastCutscene ? 1 : 0);
+                g_missionSuspended.store(true, std::memory_order_release);
+                RestoreNativeAutoDispatchPatch();
+                g_scanner.Maintain(GetTickCount64(), false);
+                lastPatchRetryMs = now;
+                for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) CleanupTrack(g_tracks[i], now, "mission_guard");
+                ReleaseAllPersisted("mission_guard");
+                ClearAllArmedSlots();
+                ClearAllVehEscapes();
+            } else if (mt == mission_guard::kExited) {
+                LogMsg("[MISSION-GUARD] RESUME flag=0 — reinstalling engine patches");
+                g_missionSuspended.store(false, std::memory_order_release);
+                InstallNativeAutoDispatchPatch();
+            } else if (!g_missionGuard.IsSuspended() && g_missionSuspended.load(std::memory_order_acquire)) {
+                // Mission/PedSwap cleared between DllMain and first ScriptMain tick.
+                g_missionSuspended.store(false, std::memory_order_release);
+                InstallNativeAutoDispatchPatch();
+            }
+            if (g_missionGuard.IsSuspended()) {
+                if (AnyEnginePatchInstalled() && (now - lastPatchRetryMs) >= 1000u) {
+                    lastPatchRetryMs = now;
+                    RestoreNativeAutoDispatchPatch();
+                }
+                vh::scriptWait(static_cast<DWORD>(g_cfg.tickMs));
+                continue;
+            }
+            fast_mem::BeginTick(now);
+            static uint32_t s_peoSettingsSeq = 0;
+            if (PeoSettingsCoord::PollModuleChanged(PeoSettingsCoord::MOD_PURSUIT_DISPATCH, s_peoSettingsSeq)) {
+                ReloadRuntimeConfig();
+            }
+            const ULONGLONG now64 = GetTickCount64();
+            RefreshGameLanguage(now64);
+            TickPursuit(now, now64);
+            ApplyPatrolQuotaBoost();
+            bool anyActive = false;
+            for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) { anyActive = true; break; }
+            g_scanner.Maintain(now64, anyActive);
+            if ((g_cfg.diagOrderLog || g_cfg.diagRecruitLog) && (lastDiagMs == 0 || (now - lastDiagMs) >= 2000u)) {
+                lastDiagMs = now;
+                if (g_cfg.diagOrderLog) DumpDispatchOrderDiag();
+                if (g_cfg.diagRecruitLog) DumpRecruitDiag();
+            }
+            if (g_cfg.debugLog && g_logFile && (now - lastStats) >= 10000u) {
+                lastStats = now; int active = 0; for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) ++active;
+                LogMsg("[STATS] activeTracks=%d persisted=%d armedNoFlee=%d(brk=%u) idleCopUnlocked=%u staleOrderReassigned=%u presetIncProt=%u pop7CopUnlocked=%u",
+                       active,
+                       CountActivePersisted(),
+                       CountActiveArmedNoFlee(),
+                       g_statArmedFleeBroken,
+                       g_statIdleCopUnlocked.load(std::memory_order_relaxed),
+                       g_statStaleOrderReassigned.load(std::memory_order_relaxed),
+                       g_statPresetIncProtected.load(std::memory_order_relaxed),
+                       g_statPop7CopUnlocked.load(std::memory_order_relaxed));
+            }
         }
         if (g_missionGuard.IsSuspended()) {
-            if (AnyEnginePatchInstalled() && (now - lastPatchRetryMs) >= 1000u) {
-                lastPatchRetryMs = now;
-                RestoreNativeAutoDispatchPatch();
-            }
-            vh::scriptWait(pollMs);
+            vh::scriptWait(static_cast<DWORD>(g_cfg.tickMs));
             continue;
         }
         if (g_cfg.testSpawnKeyEnabled && g_cfg.testSpawnKeyVk > 0) {
@@ -3362,39 +3792,12 @@ static void ScriptMain() {
             if (keyDown && !testKeyWasDown && (now - lastTestSpawnMs) >= 2500u) {
                 lastTestSpawnMs = now;
                 SpawnPursuitTestVehicle(now);
-                now = GetTickCount();
             }
             testKeyWasDown = keyDown;
+            vh::scriptWait(pollMs);
+        } else {
+            vh::scriptWait(static_cast<DWORD>(g_cfg.tickMs));
         }
-        if (lastPursuitTickMs == 0 || (now - lastPursuitTickMs) >= static_cast<DWORD>(g_cfg.tickMs)) {
-            lastPursuitTickMs = now;
-            fast_mem::BeginTick(now);
-            const ULONGLONG now64 = GetTickCount64();
-            RefreshGameLanguage(now64);
-            TickPursuit(now, now64);
-            ApplyPatrolQuotaBoost();
-            bool anyActive = false;
-            for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) { anyActive = true; break; }
-            g_scanner.Maintain(now64, anyActive);
-        }
-        if ((g_cfg.diagOrderLog || g_cfg.diagRecruitLog) && (lastDiagMs == 0 || (now - lastDiagMs) >= 2000u)) {
-            lastDiagMs = now;
-            if (g_cfg.diagOrderLog) DumpDispatchOrderDiag();
-            if (g_cfg.diagRecruitLog) DumpRecruitDiag();
-        }
-        if (g_cfg.debugLog && g_logFile && (now - lastStats) >= 10000u) {
-            lastStats = now; int active = 0; for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) ++active;
-            LogMsg("[STATS] activeTracks=%d persisted=%d armedNoFlee=%d(brk=%u) idleCopUnlocked=%u staleOrderReassigned=%u presetIncProt=%u pop7CopUnlocked=%u",
-                   active,
-                   CountActivePersisted(),
-                   CountActiveArmedNoFlee(),
-                   g_statArmedFleeBroken,
-                   g_statIdleCopUnlocked.load(std::memory_order_relaxed),
-                   g_statStaleOrderReassigned.load(std::memory_order_relaxed),
-                   g_statPresetIncProtected.load(std::memory_order_relaxed),
-                   g_statPop7CopUnlocked.load(std::memory_order_relaxed));
-        }
-        vh::scriptWait(pollMs);
     }
     for (int i = 0; i < MAX_TRACKS; ++i) if (g_tracks[i].active) CleanupTrack(g_tracks[i], GetTickCount(), "script_exit");
     ReleaseAllPersisted("script_exit");
@@ -3473,6 +3876,7 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
         g_scanner.Shutdown(false);
         WantedPersistCoord::Shutdown(false);
         ArrestCoord::Shutdown(false);
+        PeoSettingsCoord::Shutdown();
         if (g_logFile) { fflush(g_logFile); fclose(g_logFile); g_logFile = nullptr; }
     }
     return TRUE;

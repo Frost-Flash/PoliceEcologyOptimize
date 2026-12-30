@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$mods = @("ArrestNPC", "callVCPD", "NpcCrimeReport", "PoliceAiFix", "PursuitDispatch")
+$mods = @("ArrestNPC", "callVCPD", "NpcCrimeReport", "PEO_Settings", "PoliceAiFix", "PursuitDispatch")
 foreach ($m in $mods) {
     Write-Host "=== Building $m ==="
     & (Join-Path $PSScriptRoot "$m\build.ps1")
@@ -8,4 +8,4 @@ foreach ($m in $mods) {
         throw "Failed building $m"
     }
 }
-Write-Host "All 5 PoliceEcologyOptimize ASI mods built successfully."
+Write-Host "All 6 PoliceEcologyOptimize ASI mods built successfully."
